@@ -23,17 +23,12 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.services import config_service
+from app.services import branding, config_service
 
 logger = logging.getLogger(__name__)
 
-# 品牌自动识别（FR-RAG-12/13）：路径或文件名包含关键词即归属
-BRAND_PATTERNS: dict[str, tuple[str, ...]] = {
-    "高创": ("高创", "gaochuang", "servo drive", "gt-"),
-    "ACS": ("acs", "acs-"),
-    "Agito": ("agito",),
-}
-DEFAULT_BRANDS = ("高创", "ACS", "Agito")
+# 品牌自动识别（FR-RAG-12/13）：别名与型号规则集中在 branding，扫描/筛选/问答共用。
+DEFAULT_BRANDS = branding.DEFAULT_BRANDS
 
 
 class PdfRootError(ValueError):
@@ -158,23 +153,13 @@ def root_of(conn, path: Path) -> Path | None:
 
 
 def brands(conn) -> list[str]:
-    """品牌枚举（FR-RAG-13）：以 brand 表为可配置源，空表回落到内置三项。"""
-    rows = conn.execute("SELECT name FROM brand WHERE enabled=1 ORDER BY sort, name").fetchall()
-    return [r["name"] for r in rows] or list(DEFAULT_BRANDS)
+    """品牌枚举（FR-RAG-13）：以 brand 表为可配置源，空表回落到内置四项。"""
+    return branding.known_brands(conn)
 
 
 def detect_brand(rel_path: str, known: list[str]) -> str | None:
-    """从相对路径 + 文件名识别品牌；已知品牌名直接命中优先。"""
-    text = rel_path.lower()
-    for name in known:
-        if name and name.lower() in text:
-            return name
-    for name, patterns in BRAND_PATTERNS.items():
-        if name not in known:
-            continue
-        if any(p in text for p in patterns):
-            return name
-    return None
+    """从相对路径 + 文件名识别品牌；规则与问答侧共用（见 branding）。"""
+    return branding.detect_brand(rel_path, known)
 
 
 def iter_pdfs(root: Path):
@@ -344,7 +329,7 @@ def tree(conn, scope: str = "manual") -> dict:
         folders.setdefault(first, []).append(item)
         seen += 1
 
-    order = {"高创": 0, "ACS": 1, "Agito": 2, "未分类": 90}
+    order = {"高创": 0, "ACS": 1, "正运动": 2, "Agito": 3, "未分类": 90}
     groups = [
         {"name": name, "items": sorted(items, key=lambda x: x["rel_path"].lower())}
         for name, items in sorted(folders.items(), key=lambda kv: (order.get(kv[0], 50), kv[0]))

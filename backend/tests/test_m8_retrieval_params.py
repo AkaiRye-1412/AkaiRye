@@ -282,11 +282,16 @@ def test_rerank_calls_model_and_truncates(monkeypatch):
     """reranker 单例逻辑：假模型返回分数，rerank() 按分数降序截到 keep 条。"""
     from app.services import reranker
 
+    seen: dict = {}
+
     class FakeModel:
         def __init__(self, path, use_fp16=False):
             pass
 
-        def compute_score(self, pairs, normalize=True):
+        def compute_score(self, pairs, normalize=True, max_length=None, batch_size=None):
+            # 记下算力参数：max_length 必须显式传入（不传就是 512 默认，逐条慢 3 倍）
+            seen["max_length"] = max_length
+            seen["batch_size"] = batch_size
             # 让分数 = 文档里数字的倒数（文档 1 分最高）
             return [1.0 / (i + 1) for i in range(len(pairs))]
 
@@ -300,4 +305,7 @@ def test_rerank_calls_model_and_truncates(monkeypatch):
     # 分数降序：文档 0（分 1.0）应排最前
     assert out[0]["id"] == 0
     assert out[0]["rerank_score"] == pytest.approx(1.0, abs=1e-3)
+    # 2026-11-29 性能修复：必须显式传 max_length/batch_size，否则回落到 512 token 默认值
+    assert seen["max_length"] == reranker._SCORE_MAX_LENGTH
+    assert seen["batch_size"] == reranker._SCORE_BATCH_SIZE
 

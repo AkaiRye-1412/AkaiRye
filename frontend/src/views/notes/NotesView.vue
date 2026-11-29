@@ -13,7 +13,8 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { eventsSocket, notesApi } from '@/api'
+import { configApi, eventsSocket, notesApi } from '@/api'
+import type { Brand } from '@/api'
 import { ApiError } from '@/api/http'
 import { useConfigStore } from '@/stores/config'
 import { useRagStore } from '@/stores/rag'
@@ -37,6 +38,8 @@ interface NoteRow {
   summary: string | null
   tags: string | null
   note_mode: 'project' | 'card' | null
+  /** v9：品牌标签（路径/标签/正文/人工四种来源合并，可多值） */
+  brands?: string[]
 }
 
 interface NoteDetail {
@@ -79,7 +82,7 @@ const filtered = computed(() => {
   return notes.value.filter((n) => {
     if (filter.value !== 'all' && n.status !== filter.value) return false
     if (!kw) return true
-    const hay = [n.note_title, n.project_name, n.customer, n.tags, n.summary, n.path]
+    const hay = [n.note_title, n.project_name, n.customer, n.tags, n.summary, n.path, (n.brands || []).join(' ')]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -222,6 +225,53 @@ function setRightMode(m: 'preview' | 'edit') {
 const current = computed(() => notes.value.find((n) => n.path === selectedPath.value) || null)
 const isCard = computed(() => (current.value?.note_mode ?? detail.value?.note_mode) === 'card')
 const isArchived = computed(() => current.value?.status === 'archived')
+
+/* ---------------- 品牌标签（v9，FR-RAG-13 衍生） ---------------- */
+// 自动打标来自路径/标签/正文；这里只负责展示与「人工覆盖」（source=manual）
+const allBrands = ref<Brand[]>([])
+const brandOpen = ref(false)
+const editingBrands = ref<string[]>([])
+const brandSaving = ref(false)
+const currentBrands = computed(() => current.value?.brands || [])
+
+async function loadBrands() {
+  try {
+    allBrands.value = (await configApi.brands()).filter((b) => b.enabled !== 0)
+  } catch {
+    allBrands.value = []
+  }
+}
+
+function toggleBrandPop() {
+  if (!brandOpen.value) editingBrands.value = [...currentBrands.value]
+  brandOpen.value = !brandOpen.value
+}
+
+function toggleBrand(name: string) {
+  const i = editingBrands.value.indexOf(name)
+  if (i >= 0) editingBrands.value.splice(i, 1)
+  else editingBrands.value.push(name)
+}
+
+async function saveBrands() {
+  if (!selectedPath.value) return
+  brandSaving.value = true
+  try {
+    const r = await notesApi.setBrands(selectedPath.value, editingBrands.value)
+    const row = notes.value.find((n) => n.path === selectedPath.value)
+    if (row) row.brands = r.brands
+    brandOpen.value = false
+    ui.toast('success', '品牌标签已更新')
+  } catch (e) {
+    ui.toast('warn', (e as Error).message || '品牌保存失败')
+  } finally {
+    brandSaving.value = false
+  }
+}
+
+watch(selectedPath, () => {
+  brandOpen.value = false
+})
 
 const saveText = computed(() => {
   if (saveState.value === 'saving') return '保存中…'
@@ -723,6 +773,7 @@ function onKeydown(e: KeyboardEvent) {
 
 onMounted(async () => {
   if (!config.loaded) await config.load()
+  void loadBrands()
   await refreshList()
   await syncFromRoute()
 
@@ -847,6 +898,7 @@ onUnmounted(() => {
                 <div class="nr-main">
                   <span class="nr-title">
                     {{ rowTitle(n) }}
+                    <span v-for="b in n.brands || []" :key="b" class="brand-chip">{{ b }}</span>
                     <span v-if="n.head_ok === 0" class="badge warn" title="缺少 name 头部字段（存量整理可补齐）">缺头</span>
                   </span>
                   <span class="nr-summary">{{ n.summary || '—' }}</span>
@@ -894,6 +946,32 @@ onUnmounted(() => {
         <span class="crumb-current" :title="`${notesFolder} / ${selectedPath}`">{{ rowTitle(current) || selectedPath }}</span>
       </div>
       <div class="note-actions">
+        <div class="brand-edit" @click.stop>
+          <button
+            class="btn sm ghost brand-btn"
+            :title="currentBrands.length ? `品牌：${currentBrands.join('、')}（点击可手动修改）` : '未识别品牌，可手动指定'"
+            @click="toggleBrandPop"
+          >
+            <Icon name="layers" :size="13" />
+            <span>{{ currentBrands.length ? currentBrands.join(' / ') : '品牌' }}</span>
+          </button>
+          <div v-if="brandOpen" class="brand-pop">
+            <p class="brand-pop-tip">勾选该笔记涉及的品牌（可多选，人工结果优先于自动识别）</p>
+            <label v-for="b in allBrands" :key="b.name" class="brand-pop-item">
+              <input
+                type="checkbox"
+                :checked="editingBrands.includes(b.name)"
+                @change="toggleBrand(b.name)"
+              />
+              <span>{{ b.name }}</span>
+            </label>
+            <p v-if="!allBrands.length" class="brand-pop-tip">品牌枚举为空，请到设置页添加</p>
+            <div class="brand-pop-act">
+              <button class="btn sm ghost" @click="brandOpen = false">取消</button>
+              <button class="btn sm primary" :disabled="brandSaving" @click="saveBrands">保存</button>
+            </div>
+          </div>
+        </div>
         <span class="save-status" :class="saveState"><span class="dot" />{{ saveText }}</span>
         <span class="index-chip" :class="indexState">
           <Icon :name="indexState === 'ready' ? 'checkCircle' : indexState === 'failed' ? 'alert' : 'clock'" :size="13" />
@@ -1690,5 +1768,61 @@ onUnmounted(() => {
 @media (max-width: 1180px) {
   .notes-table-head, .note-row { grid-template-columns: minmax(0, 1fr) 70px 78px 90px 22px; }
   .notes-table-head span:nth-child(5), .nr-tags { display: none; }
+}
+
+/* ---- 品牌标签（v9） ---- */
+.brand-chip {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--blue-ink);
+  background: var(--blue-soft);
+  border: 1px solid var(--blue-line);
+  white-space: nowrap;
+}
+.brand-edit { position: relative; }
+.brand-btn { max-width: 190px; }
+.brand-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brand-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 180px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+}
+.brand-pop-tip {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.brand-pop-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 2px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.brand-pop-act {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
 }
 </style>

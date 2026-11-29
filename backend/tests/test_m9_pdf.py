@@ -214,3 +214,65 @@ def test_scanned_pdf_marked_failed(env):
         )
         conn.commit()
     assert client.get(f"/api/manuals/{scanned['id']}").json()["status"] == "failed"
+
+
+# ---- 2026-11-29：命令手册专项（目录页剔除 / 结构标签保留 / 切块补标题） ---------
+
+def _make_ref_pdf(path: Path) -> None:
+    """仿命令手册：目录页（编号+页码） + 词条页（Description/Syntax 标签）。"""
+    import pymupdf
+
+    doc = pymupdf.open()
+
+    toc = doc.new_page(width=595, height=842)
+    toc.insert_text((60, 80), "Table of Contents", fontname="china-s", fontsize=20)
+    y = 120
+    for name in ("1.1 FIRST", "1.2 SECOND", "1.3 THIRD", "1.4 FOURTH"):
+        toc.insert_text((60, y), name, fontname="china-s", fontsize=11)
+        toc.insert_text((200, y), str(y // 10), fontname="china-s", fontsize=11)
+        y += 24
+
+    body = [
+        ("1.1 FIRST", "FIRST is a real array, one element per axis.",
+         "FIRST(Axis_Index) = Value", "Value in user units, default = 0."),
+        ("1.2 SECOND", "SECOND sets the wait time inside the target zone.",
+         "SECOND(Axis_Index) = Value", "Value in milliseconds, range 0..1000."),
+        ("1.3 THIRD", "THIRD returns the current reference velocity.",
+         "REAL v = THIRD", "Read only value in user units."),
+    ]
+    for title, desc, syntax, arg in body:
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((60, 90), title, fontname="china-s", fontsize=17)
+        page.insert_text((60, 130), "Description", fontname="china-s", fontsize=11)
+        page.insert_text((60, 150), desc, fontname="china-s", fontsize=11)
+        page.insert_text((60, 190), "Syntax", fontname="china-s", fontsize=11)
+        page.insert_text((60, 210), syntax, fontname="china-s", fontsize=11)
+        page.insert_text((60, 250), "Arguments", fontname="china-s", fontsize=11)
+        page.insert_text((60, 270), arg, fontname="china-s", fontsize=11)
+
+    doc.save(path)
+    doc.close()
+
+
+def test_ref_manual_drops_toc_and_keeps_struct_labels(tmp_path: Path):
+    pdf = tmp_path / "命令手册.pdf"
+    _make_ref_pdf(pdf)
+    parsed = pdf_parse.parse_pdf(pdf, chunk_chars=400, chunk_overlap=0)
+
+    assert parsed.index_pages >= 1, "目录页应被整页跳过"
+    contents = [c["content"] for c in parsed.chunks]
+
+    # 目录页不再产出「只有编号+名字」的空块
+    assert not any(c.strip() == "1.1 FIRST" for c in contents)
+    # 目录标题不进标题路径（旧实现会让整本正文都挂在 List of Tables 下）
+    assert not any((c["title_path"] or "").startswith("Table of Contents") for c in parsed.chunks)
+
+    # 结构标签保留，且没有被当成标题切成碎节
+    first = next(c for c in parsed.chunks if "FIRST is a real array" in c["content"])
+    assert "Description" in first["content"]
+    assert "Syntax" in first["content"]
+    assert first["title_path"] == "1.1 FIRST"
+    assert "1.2 SECOND" not in first["content"]
+
+    # 目录页被剔除后，正文标题栈从第一章重新开始（没有悬挂的上级标题）
+    assert all((c["title_path"] or "").count(" / ") == 0 for c in parsed.chunks)

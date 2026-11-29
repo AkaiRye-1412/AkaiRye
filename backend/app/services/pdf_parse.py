@@ -39,6 +39,32 @@ NUMBER_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2}){0,3})[\s、．.]\s*(\S.{0,60})$"
 # 标题不应以句末标点结尾
 SENTENCE_END = tuple("。；;，,、：:")
 
+# 目录/索引类章节标题：这类标题不入标题栈，否则整本正文都被挂到它下面
+INDEX_HEAD_RE = re.compile(
+    r"^(?:table of contents|contents|list of tables|list of figures|index)$",
+    re.IGNORECASE,
+)
+# 目录条目行：「3.8.46 RSNAP」「4.2 ECGETSN」等编号开头的短行
+TOC_ENTRY_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,3}\s*[A-Za-z\u4e00-\u9fff]")
+# 纯页码行：「383」「- 21 -」
+PAGE_NO_RE = re.compile(r"^[-—\s]*\d{1,4}[-—\s]*$")
+# 标题行内编号与名字粘连：「3.8.46RSNAP」→「3.8.46 RSNAP」
+HEADING_TIGHT_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,3}){1,3})\s*([A-Z\u4e00-\u9fff].*)$")
+
+# 手册词条的结构标签：它们通常也是加粗短行，会被 _heading_level 的「加粗短行」
+# 兜底当成标题，把一个词条拆成「Description / Syntax / Arguments」三个碎节。
+# 保住标签（页眉页脚判定改造后它们不再被删）而不当标题，词条才能整块入库。
+STRUCT_LABEL_RE = re.compile(
+    r"^(?:description|syntax|syntax\s+description|arguments?|parameters?|parameter\s+description"
+    r"|remarks?|comments?|notes?|examples?|usage|returns?|return\s+value|result"
+    r"|type|types|units?|range|default|accessibility|tag|tags|category|scope"
+    r"|format|options?|switches?|see\s+also|related\s+.*"
+    r"|\.net\s+library\s+methods?|c\s+library\s+functions?"
+    r"|valid\s+values|取值范围|参数|说明|语法|示例|示例代码|备注|返回值|类型|单位|默认值"
+    r"|访问权限|标签|相关.*|注意事项?)$",
+    re.IGNORECASE,
+)
+
 
 class PdfNoTextError(ValueError):
     """PDF 没有可抽取的文本层（扫描件/纯图片）。"""
@@ -56,6 +82,8 @@ class ParsedPdf:
     chunks: list[dict] = field(default_factory=list)
     toc: list[dict] = field(default_factory=list)
     scanned_pages: list[int] = field(default_factory=list)
+    # 被判定为目录/索引页而整页跳过的页数（不入库，仅用于入库结果说明）
+    index_pages: int = 0
 
 
 @dataclass
@@ -64,6 +92,15 @@ class _Line:
     text: str
     size: float
     bold: bool
+    # 页内序号与所在页总行数：用于「页眉页脚只在页首/页尾」的判定。
+    # 只按「同一文本跨页重复」判定会把 Description / Syntax / Arguments 这类
+    # 每页都出现的**结构标签**当成页脚删掉，词条于是退化成无标签的散句。
+    pos: int = 0
+    page_lines: int = 1
+
+    @property
+    def edge(self) -> bool:
+        return self.pos < 2 or self.pos >= self.page_lines - 2
 
 
 def _import_pymupdf():
@@ -111,6 +148,10 @@ def _extract_lines(doc) -> tuple[list[_Line], list[int]]:
                 page_lines.append(_Line(page=pno + 1, text=text, size=size, bold=bold))
         if not page_lines:
             empty_pages.append(pno + 1)
+        else:
+            total = len(page_lines)
+            for i, ln in enumerate(page_lines):
+                ln.pos, ln.page_lines = i, total
         lines.extend(page_lines)
     return lines, empty_pages
 
@@ -130,6 +171,9 @@ def _heading_level(ln: _Line, body: float) -> int | None:
     """判定标题层级（1 最高）：章节关键词 > 编号深度 > 字号倍数 > 加粗短行。"""
     text = ln.text
     if len(text) > HEAD_MAX_CHARS:
+        return None
+    # 词条结构标签（Description/Syntax/Arguments…）不当标题，否则词条会被拆碎
+    if STRUCT_LABEL_RE.match(text.strip()):
         return None
     # 页眉页脚常见的纯数字/页码行
     if re.fullmatch(r"[-—\s]*\d{1,4}[-—\s]*", text):
@@ -155,21 +199,53 @@ def _heading_level(ln: _Line, body: float) -> int | None:
         elif ratio >= 1.12:
             level = 3
     if level is None and ln.bold and len(text) <= 30 and not looks_like_sentence:
-        level = 3
+        # 单 token 的加粗短行多半是表格行/参数名（Axis_ / Index / Value），当成标题会
+        # 从参数表中间把词条劈开；中文短标题（>=4 字）仍按标题认。
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+        if (has_cjk and len(text) >= 4) or (not has_cjk and len(text.split()) >= 2):
+            level = 3
     if level is not None and looks_like_sentence:
         return None
     return level
 
 
 def _repeated_lines(lines: list[_Line]) -> set[str]:
-    """跨页重复的文本（页眉/页脚/水印）：同一行在 >=3 页出现即剔除。"""
+    """跨页重复的文本（页眉/页脚/水印）：同一行在 >=3 页的**页边**出现即剔除。
+
+    只看页边（页首/页尾 2 行）是有意为之：命令手册的每个词条都会出现
+    Description / Syntax / Arguments / Tag / Accessibility，它们同样"跨页重复"，
+    但位于版面中部、是词条结构本身。旧实现按全局重复判定，把它们整批删掉，
+    导致入库后每个词条只剩描述正文，语法和参数全丢。
+    """
     pages_of: dict[str, set[int]] = {}
     for ln in lines:
-        if len(ln.text) > 60:
+        if len(ln.text) > 60 or not ln.edge:
             continue
         key = re.sub(r"\d+", "#", ln.text)  # 页码数字归一化，识别「第 # 页」
         pages_of.setdefault(key, set()).add(ln.page)
     return {k for k, pages in pages_of.items() if len(pages) >= REPEAT_PAGE_THRESHOLD}
+
+
+def _is_index_page(page_lines: list[_Line]) -> bool:
+    """目录/索引页判定：整页几乎都是「编号 + 短标题」或纯页码。
+
+    这类页面入库只会贡献噪声——一条命令在目录里出现的块内容就是
+    「3.8.46 RSNAP」六个字，却会被关键词检索稳定命中，把真正有正文的词条挤下去。
+    双条件（比例 + 平均行长）避免误杀参数表：参数表行更长，比例也达不到。
+    """
+    n = len(page_lines)
+    if n < 6:
+        return False
+    if sum(len(ln.text) for ln in page_lines) / n > 50:
+        return False
+    hits = sum(1 for ln in page_lines if TOC_ENTRY_RE.match(ln.text) or PAGE_NO_RE.match(ln.text))
+    return hits / n >= 0.6
+
+
+def _norm_heading(text: str) -> str:
+    """标题归一化：抽出与编号粘连的名字，`3.8.46RSNAP` → `3.8.46 RSNAP`。"""
+    m = HEADING_TIGHT_RE.match(text.strip())
+    return f"{m.group(1)} {m.group(2)}" if m else text.strip()
 
 
 def _norm_key(text: str) -> str:
@@ -284,40 +360,77 @@ def parse_pdf(path: str | Path, *, max_pages: int = 4000,
         body = _body_size(lines)
         repeated = _repeated_lines(lines)
 
-        # ---- 按标题切节（标题栈维护层级路径） ----
+        # ---- 按标题切节（标题栈维护层级路径；目录/索引页整页跳过） ----
         sections: list[dict] = []
         stack: list[tuple[int, str]] = []
-        current = {"title_path": "", "page": lines[0].page if lines else 1, "lines": []}
+        current = {"title_path": "", "heading": "", "page": lines[0].page if lines else 1, "lines": []}
         toc: list[dict] = []
 
+        by_page: dict[int, list[_Line]] = {}
         for ln in lines:
-            if len(ln.text) <= 60 and _norm_key(ln.text) in repeated:
-                continue  # 页眉页脚
-            level = _heading_level(ln, body)
-            if level is not None:
-                # 收束上一节
-                if current["lines"] or current["title_path"]:
-                    sections.append(current)
-                while stack and stack[-1][0] >= level:
-                    stack.pop()
-                stack.append((level, ln.text))
-                title_path = " / ".join(t for _, t in stack)
-                toc.append({"title": ln.text, "level": level, "page": ln.page, "path": title_path})
-                current = {"title_path": title_path, "page": ln.page, "lines": [(ln.page, ln.text)]}
-            else:
-                current["lines"].append((ln.page, ln.text))
+            by_page.setdefault(ln.page, []).append(ln)
+
+        index_pages = 0
+        for page in sorted(by_page):
+            page_lines = by_page[page]
+            if _is_index_page(page_lines):
+                # 目录页不产出任何块；同时清空标题栈——目录里的 3.8 / 3.8.46 是索引层级，
+                # 不是正文层级，留着会让后面整本正文都挂到「List of Tables」下面。
+                index_pages += 1
+                stack.clear()
+                continue
+            for ln in page_lines:
+                # 页眉页脚判定：结构标签（Description/Syntax/…）跨页重复但不在页边，
+                # 不该删；长串（>=30 字）重复行即使落在版面中部也是页眉页脚，照删。
+                # 结构标签直接豁免——有些手册的唯一标签就贴在页首，按位置判会误删。
+                if (len(ln.text) <= 60 and _norm_key(ln.text) in repeated
+                        and not STRUCT_LABEL_RE.match(ln.text.strip())
+                        and (ln.edge or len(ln.text) >= 30)):
+                    continue
+                text = ln.text.strip()
+                level = _heading_level(ln, body)
+                if INDEX_HEAD_RE.match(text) and (level or 3) <= 2:
+                    # 「Table of Contents / List of Tables」本身也不入栈、不入正文；
+                    # 只在章级/节级标题位置上认，避免把参数名 Index 当目录标题
+                    if current["lines"] or current["title_path"]:
+                        sections.append(current)
+                    stack.clear()
+                    current = {"title_path": "", "heading": "", "page": page, "lines": []}
+                    continue
+                if level is not None:
+                    # 收束上一节
+                    if current["lines"] or current["title_path"]:
+                        sections.append(current)
+                    while stack and stack[-1][0] >= level:
+                        stack.pop()
+                    heading = _norm_heading(text)
+                    stack.append((level, heading))
+                    title_path = " / ".join(t for _, t in stack)
+                    toc.append({"title": heading, "level": level, "page": ln.page, "path": title_path})
+                    current = {"title_path": title_path, "heading": heading, "page": ln.page,
+                               "lines": [(ln.page, heading)]}
+                else:
+                    current["lines"].append((ln.page, ln.text))
         if current["lines"] or current["title_path"]:
             sections.append(current)
+
+        if index_pages:
+            logger.info("跳过目录/索引页 %d 页（不入库）", index_pages)
 
         # ---- 节内切块 ----
         chunks: list[dict] = []
         for sec in sections:
             title_path = sec["title_path"]
+            heading = sec.get("heading") or ""
             # 每节第一行就是该节标题（构建 section 时写入），保留在正文里让块自解释
-            for page, part_lines in _split_lines(sec["lines"], chunk_chars, chunk_overlap):
+            for i, (page, part_lines) in enumerate(_split_lines(sec["lines"], chunk_chars, chunk_overlap)):
                 content = "\n".join(part_lines).strip()
                 if len(content) < CHUNK_MIN_CHARS:
                     continue
+                # 一节被切成多块时给后续块补回标题行：否则第二块从半句话开场，
+                # 既看不懂是什么词条，引用回跳也认不出位置。
+                if i > 0 and heading and not content.startswith(heading):
+                    content = f"{heading}\n{content}"
                 chunks.append(
                     {"seq": len(chunks), "title_path": title_path or None, "page": page, "content": content}
                 )
@@ -331,6 +444,7 @@ def parse_pdf(path: str | Path, *, max_pages: int = 4000,
             chunks=chunks,
             toc=toc,
             scanned_pages=empty_pages[:50],
+            index_pages=index_pages,
         )
     finally:
         doc.close()

@@ -112,6 +112,24 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v7 完成（note_file 增加 note_type：after_sales / memo）")
 
+    if 8 not in applied:
+        _migrate_v8_brand_seed(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (8, 'brand_seed', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v8 完成（品牌枚举预置：高创 / ACS / 正运动 / Agito）")
+
+    if 9 not in applied:
+        conn.executescript(_NOTE_BRAND_V9_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (9, 'note_brand', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v9 完成（笔记品牌标签 note_brand：多值，path/tag/content/manual）")
+
 
 # v3：M7 存量整理（03 文档 6 章三期表预留的落位）。
 # - cleanup_item.before_content 保存执行前的完整原文，回滚按字节还原（只写头部 ≠ 只回滚头部：
@@ -195,6 +213,25 @@ CREATE INDEX IF NOT EXISTS idx_git_repo_display ON git_repo (display);
 """
 
 
+# v9：笔记品牌标签（多值）。客户名不能当品牌用（用户明确：客户不会叫 ACS/高创/正运动/Agito），
+# 一篇售后笔记也可能同时涉及多个品牌，所以按「来源」分行存：
+#   path    路径/文件夹名命中（如 ACS/、高创/）——整篇生效
+#   tag     note_file.tags 里写了品牌词——整篇生效
+#   content 正文块命中别名且达到阈值——仅用于展示与粗召回，检索另有块级判定
+#   manual  人工指定，优先级最高，重算时保留
+_NOTE_BRAND_V9_SQL = """
+CREATE TABLE IF NOT EXISTS note_brand (
+    note_path   TEXT NOT NULL,
+    brand       TEXT NOT NULL,
+    source      TEXT NOT NULL CHECK (source IN ('path','tag','content','manual')),
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (note_path, brand, source)
+);
+CREATE INDEX IF NOT EXISTS idx_note_brand_brand ON note_brand (brand);
+CREATE INDEX IF NOT EXISTS idx_note_brand_path  ON note_brand (note_path);
+"""
+
+
 # v2：note_file 列表展示派生字段（列已存在则跳过，兼容 v1 新库与旧库）
 _NOTE_FILE_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("note_title", "TEXT"),
@@ -225,6 +262,23 @@ def _migrate_v2_note_file_columns(conn: sqlite3.Connection) -> None:
         if name not in existing:
             conn.execute(f"ALTER TABLE note_file ADD COLUMN {name} {decl}")
     # 旧行为 NULL：下次 GET /api/notes（或启动重扫）时由 scan_file 填充
+
+
+def _migrate_v8_brand_seed(conn: sqlite3.Connection) -> None:
+    """v8：预置品牌枚举（FR-RAG-13）。
+
+    用 INSERT OR IGNORE：已有同名品牌不覆盖用户的排序/启用状态。
+    """
+    rows = (
+        ("高创", 0),
+        ("ACS", 1),
+        ("正运动", 2),
+        ("Agito", 3),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO brand (name, sort, enabled) VALUES (?, ?, 1)",
+        rows,
+    )
 
 
 def _migrate_v7_note_file_note_type(conn: sqlite3.Connection) -> None:

@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.services import config_service, embedding, textutil, vault
+from app.services import branding, config_service, embedding, textutil, vault
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -295,11 +295,13 @@ def index_note(conn, rel: str, *, force: bool = False) -> dict:
     if is_excluded(conn, rel):
         deleted = _delete_chunks(conn, rel)
         _set_status(conn, rel, "excluded")
+        branding.clear_note_brands(conn, rel)
         return {"status": "excluded", "chunks": 0, "reason": f"已移出知识库（删 {deleted} 块）"}
 
     if not _in_whitelist(conn, rel):
         deleted = _delete_chunks(conn, rel)
         _set_status(conn, rel, "excluded")
+        branding.clear_note_brands(conn, rel)
         return {"status": "excluded", "chunks": 0, "reason": f"移出白名单（删 {deleted} 块）"}
 
     abs_path = vault.resolve_note_abs(conn, rel)
@@ -324,6 +326,9 @@ def index_note(conn, rel: str, *, force: bool = False) -> dict:
             and all(r["model_id"] == model_id for r in old)
         ):
             _set_status(conn, rel, "ready")
+            # 品牌标签跟着内容走：跳过索引也要重算（改了标题/标签/正文措辞都会影响归属）
+            branding.tag_note(conn, rel, commit=False)
+            conn.commit()
             return {"status": "skipped", "chunks": len(old), "reason": "内容与模型未变化"}
 
     # 嵌入输入：标题 + 内容前段（截断长度可配；默认 700 是为了省云端配额，本机可放大到分块上限）
@@ -370,6 +375,8 @@ def index_note(conn, rel: str, *, force: bool = False) -> dict:
                 (chunk_id, json.dumps(vectors[p["seq"]])),
             )
     _set_status(conn, rel, "ready", embed_error or None)
+    # 品牌标签（v9）：路径/标签整篇归属 + 正文块命中，只写 note_brand，不重建块
+    branding.tag_note(conn, rel, commit=False)
     conn.commit()
     return {
         "status": "ready",
@@ -381,6 +388,7 @@ def index_note(conn, rel: str, *, force: bool = False) -> dict:
 def delete_note_index(conn, rel: str) -> int:
     """笔记删除时清理块三件套（watchdog deleted 分支）。"""
     deleted = _delete_chunks(conn, rel)
+    branding.clear_note_brands(conn, rel, commit=False)
     conn.commit()
     if deleted:
         broker.publish("index.updated", {"note_path": rel, "status": "deleted", "chunks": 0})

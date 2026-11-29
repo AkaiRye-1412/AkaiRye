@@ -318,8 +318,60 @@ def test_scope_current_uses_reported_context(client, monkeypatch):
     assert cits and all("炬光" in (ct["note_path"] or "") for ct in cits)
 
 
-# ---- 同会话并发 409（04 文档 3.10） ----------------------------------------------
+def test_ask_auto_brand_scope(client, monkeypatch):
+    """问题里出现品牌/产品词时，scope 快照应自动落成 brand；对比类问句保持全库。"""
+    c, _, _ = client
+    s = c.post("/api/rag/sessions", json={}).json()
 
+    monkeypatch.setattr(rag_service, "_llm_stream", lambda conn, messages: iter(["ok"]))
+
+    ask = c.post("/api/rag/ask", json={
+        "session_id": s["id"],
+        "question": "ACS 的 ERR-1204 怎么处理",
+        "scope": {"mode": "all"},
+    }).json()
+    msg = _wait_done(c, ask["message_id"])
+    assert msg["scope"]["mode"] == "brand"
+    assert msg["scope"]["brands"] == ["ACS"]
+    assert msg["scope"]["brand_source"] == "question"
+
+    s2 = c.post("/api/rag/sessions", json={}).json()
+    cross = c.post("/api/rag/ask", json={
+        "session_id": s2["id"],
+        "question": "ACS 和高创的 JOG 有什么区别",
+        "scope": {"mode": "all"},
+    }).json()
+    cross_msg = _wait_done(c, cross["message_id"])
+    assert cross_msg["scope"] == {"mode": "all"}
+
+
+# ---- 思维链透传（2026-11-29：思考模型 30s 空白期） --------------------------------
+
+def test_reasoning_not_stored_in_answer(client, monkeypatch):
+    """思考流只走 WS 展示，不落库：答案正文里不能混进 reasoning_content。"""
+    c, _, _ = client
+
+    monkeypatch.setattr(rag_service, "_llm_stream",
+                        lambda conn, messages: iter(["先答一句 [1]。"]))
+    s = c.post("/api/rag/sessions", json={}).json()
+    first = c.post("/api/rag/ask", json={"session_id": s["id"], "question": "第一问",
+                                        "scope": {"mode": "all"}}).json()
+    _wait_done(c, first["message_id"])
+
+    def fake_llm(conn, messages):
+        yield ("reasoning", "先找 SETTLEA 的定义……")
+        yield ("content", "SETTLEA 是到位窗口 [1]。")
+
+    # 第二轮带上会话历史，走正常生成分支（首问且无命中会直接返回"未找到"）
+    monkeypatch.setattr(rag_service, "_llm_stream", fake_llm)
+    ask = c.post("/api/rag/ask", json={"session_id": s["id"], "question": "SETTLEA 是什么",
+                                       "scope": {"mode": "all"}}).json()
+    msg = _wait_done(c, ask["message_id"])
+    assert msg["content"] == "SETTLEA 是到位窗口 [1]。"
+    assert "先找 SETTLEA 的定义" not in msg["content"]
+
+
+# ---- 同会话并发 409（04 文档 3.10） ----------------------------------------------
 def test_ask_conflict_while_generating(client, monkeypatch):
     c, _, _ = client
     s = c.post("/api/rag/sessions", json={}).json()
@@ -475,3 +527,430 @@ def test_scope_explicit_null_skips_stale_context(client, monkeypatch):
     msg = _wait_done(c, ask["message_id"])
     assert any("炬光" in (ct["note_path"] or "") for ct in msg["citations"])
     rag_service.update_context({})
+
+
+# ---- 2026-11-29：手册命令名精确匹配 + 目录空块剔除 --------------------------------
+
+def test_command_terms_extraction():
+    from app.services import textutil
+
+    assert textutil.command_terms("RSNAP 是什么") == ["RSNAP"]
+    assert textutil.command_terms("SETTLEA 取值范围") == ["SETTLEA"]
+    assert textutil.command_terms("how to use the VSD command") == ["VSD"]
+    assert textutil.command_terms("#SD 和 SD 有什么区别") == ["SD"]  # # 前缀归一
+    assert textutil.command_terms("怎么设置轴的参数") == []
+    assert textutil.command_terms("ACSPL+ 手册在哪") == []  # 文档名不算命令
+
+
+def test_toc_only_chunk_detection():
+    assert rag_service.is_toc_only({"content": "3.8.46 RSNAP"})
+    assert rag_service.is_toc_only({"content": "3.8.46RSNAP\n4.1 VSD"})
+    assert not rag_service.is_toc_only({"content": "3.8.46 RSNAP\nRSNAP is a real array."})
+    # 点引导目录页：整块大部分行是「条目名 + 点 + 页码」，正文信息为零
+    toc_page = "1Introduction ____ 14\nVarCom Overview ........ 14\nManual Format ........ 14\nAdded x .......... 15"
+    assert rag_service.is_toc_only({"content": toc_page})
+    # 只是正文里偶尔出现点引导，不当目录块
+    body = "Syntax\nMASTER axis=1\n ........ 5\nMASTER defines master-slave motion between axes.\nDone."
+    assert not rag_service.is_toc_only({"content": body})
+
+
+def test_command_channel_prefers_entry_over_toc(client):
+    """命令名精确匹配：词条块要压过「只有标题」的目录块。"""
+    from app.db.database import connect
+
+    monkeypatch_free = connect()
+    try:
+        now = "2026-11-29T00:00:00+00:00"
+        cur = monkeypatch_free.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at)"
+            " VALUES ('REF', 'C:/tmp/ref.pdf', 1, 1, 'ready', 100, 10, ?)", (now,),
+        )
+        mid = cur.lastrowid
+        rows = [
+            ("3.8.46 RSNAP", "3.8.46 RSNAP", 21),                       # 目录空块
+            ("3.8.46 RSNAP", "3.8.46 RSNAP\nDescription\nRSNAP is a real array, one element per axis.", 436),
+        ]
+        for seq, (title, body, page) in enumerate(rows):
+            cur = monkeypatch_free.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (mid, seq, title, page, body, f"h{seq}", now),
+            )
+            cid = cur.lastrowid
+            monkeypatch_free.execute(
+                "INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                (body, cid),
+            )
+        monkeypatch_free.commit()
+
+        result = rag_service.retrieve(
+            monkeypatch_free, "RSNAP 是什么", {"mode": "all"},
+            top_k=8, min_similarity=0, rerank={"enabled": False, "model_path": "", "top_n": 30, "keep": 5},
+        )
+        contents = [c["content"] for c in result["chunks"]]
+        assert any("real array" in c for c in contents), "词条正文应被检索到"
+        assert not any(c.strip() == "3.8.46 RSNAP" for c in contents), "目录空块应被剔除"
+        assert "real array" in contents[0], "词条块应排在第一位"
+    finally:
+        monkeypatch_free.close()
+
+
+# ---- 2026-11-29：跨产品覆盖（同一概念在不同手册叫法不同） -------------------------
+
+def _chunk(cid, manual_id, score, text, page=1, note=None):
+    return {"id": cid, "manual_id": manual_id, "note_path": note, "content": text,
+            "rerank_score": score, "title_path": "", "page": page,
+            "source_type": "manual" if manual_id else "note", "note_title": ""}
+
+
+def test_coverage_pulls_in_other_products_and_gates_noise():
+    """名额先保证每本手册 1 条，但「只沾到边」和「不含关键词」的块要被挡住。"""
+    ranked = [
+        _chunk(1, 4, 0.95, "JOG command: JOG axis_list"),
+        _chunk(2, 4, 0.90, "JOG syntax"),
+        _chunk(3, 4, 0.85, "JOG example"),
+        _chunk(4, 4, 0.80, "more JOG"),
+        _chunk(5, 7, 0.75, "J\nDefinition\nJog Command\nType\nCommand\nSyntax J"),
+        _chunk(6, 6, 0.30, "jogging related", page=9),   # 分数太低：不保底
+        _chunk(7, 5, 0.70, "0 to 3", page=9),            # 不含 jog：词闸挡掉
+    ]
+    out = rag_service._select_with_coverage(ranked, 5, "jog")
+    ids = [c["id"] for c in out]
+
+    assert 5 in ids, "另一本手册里叫 J 的 jog 词条必须进榜"
+    assert 7 not in ids, "不含关键词的参数碎片不能为了覆盖而进榜"
+    assert 6 not in ids, "分数过低的文档不保底"
+    assert sum(1 for c in out if c["manual_id"] == 4) <= rag_service.DOC_CAP
+
+
+def test_coverage_without_command_term_keeps_score_order():
+    """纯中文问题没有命令名，词闸不生效，按分数取（不强行覆盖）。"""
+    ranked = [_chunk(1, 4, 0.9, "报错处理"), _chunk(2, 4, 0.8, "报错处理二"),
+              _chunk(3, 7, 0.1, "无关")]
+    out = rag_service._select_with_coverage(ranked, 2, "驱动器报错怎么办")
+    assert [c["id"] for c in out] == [1, 2]
+
+
+def test_coverage_fill_prefers_entry_title_over_chapter_listing():
+    """补位时「标题里写着命令名」的词条块，要压过分数更高的整章变量清单块。
+
+    实测场景：查 `RSNAP`，`3.8.46 RSNAP`（205 字定义）与 `3. ACSPL+ Variables`
+    （整章变量表，顺带含 RSNAP）同时入池，清单正文更长、分数更高，补位时把名额占走。
+    """
+    ranked = [
+        _chunk(1, 4, 0.90, "n the system RPOSCOMP RSNAP PPOS"),   # 章节清单（高分）
+        _chunk(2, 7, 0.85, "RSNAP 也出现在高创手册的说明里"),
+        _chunk(3, 4, 0.74, "3. ACSPL+ Variables RPOS RSNAP PPOS"),  # 章节清单
+        _chunk(4, 4, 0.70, "3.8.46 RSNAP Description RSNAP is a real array"),  # 词条本体
+    ]
+    ranked[0]["title_path"] = "3. ACSPL+ Variables"
+    ranked[2]["title_path"] = "3. ACSPL+ Variables"
+    ranked[3]["title_path"] = "3.8.46 RSNAP"
+
+    ids = [c["id"] for c in rag_service._select_with_coverage(ranked, 3, "RSNAP 是什么")]
+    assert 4 in ids, "标题命中命令名的词条块应优先补位"
+    assert 3 not in ids, "同分数的章节清单块应让位给词条本体"
+
+
+def test_elliptical_followup_inherits_previous_topic(client):
+    """「jog」→「详细介绍下acs的」：省略句要沿用上一轮主题，否则检索会退化成讲品牌介绍。"""
+    from app.db.database import connect
+
+    assert rag_service._is_topicless("详细介绍下acs的")
+    assert rag_service._is_topicless("继续说")
+    assert not rag_service._is_topicless("jog")
+    assert not rag_service._is_topicless("介绍下高创的mfbdir")
+
+    conn = connect()
+    try:
+        now = "2026-11-30T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at, brand)"
+            " VALUES ('ACSPL+ 手册', 'C:/tmp/acspl.pdf', 1, 1, 'ready', 100, 500, ?, 'ACS')", (now,),
+        ).lastrowid
+        rows = [
+            ("1. 手册介绍", "本手册介绍 ACS 控制器的界面、历史记录功能与安装说明。", 3),
+            ("3.17 Jog Methods", "Table 3-22. Jog Methods\nJog  Initiates a single-axis jog motion.", 160),
+        ]
+        ids = {}
+        for seq, (title, body, page) in enumerate(rows):
+            cid = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (mid, seq, title, page, body, f"h{seq}", now),
+            ).lastrowid
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)", (body, cid))
+            ids[title] = cid
+        conn.commit()
+
+        scope = {"mode": "brand", "brands": ["ACS"]}
+        kw = dict(top_k=3, rerank={"enabled": False})
+        jog_id = ids["3.17 Jog Methods"]
+        without = [c["id"] for c in rag_service.retrieve(conn, "详细介绍下acs的", scope, **kw)["chunks"]]
+        assert jog_id not in without, "不补主题时，「介绍」类噪声会把上一轮的 JOG 挤出去"
+
+        with_hint = [c["id"] for c in rag_service.retrieve(
+            conn, "详细介绍下acs的", scope, history_hint="jog", **kw)["chunks"]]
+        assert jog_id in with_hint, "补主题后应命中上一轮的 JOG"
+    finally:
+        conn.close()
+
+
+def test_followup_with_qualifier_inherits_topic(client):
+    """「peg」→「增量式介绍下」：带限定词的追问也要拼上上一轮主题。
+
+    实测这个句子在英文手册里一个字都匹配不上，FTS 退化成「增量/量式/介绍」的 bigram，
+    捞回 EtherCAT 介绍、换相笔记，那轮只拿到 1 条 ASSIGNMARK 例子。
+    """
+    assert rag_service._needs_history_topic("增量式介绍下")
+    assert rag_service._needs_history_topic("详细介绍下acs的")
+    assert rag_service._needs_history_topic("再详细点")
+    # 带疑问词的是新问题，不是追问
+    assert not rag_service._needs_history_topic("高创的换相怎么调")
+    assert not rag_service._needs_history_topic("ACS 的状态获取函数怎么写")
+    # 直接给命令名的也不算追问
+    assert not rag_service._needs_history_topic("PEG_I")
+    assert not rag_service._needs_history_topic("jog")
+
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-11-30T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at, brand)"
+            " VALUES ('ACSPL+ 手册', 'C:/tmp/acspl-peg.pdf', 1, 1, 'ready', 100, 900, ?, 'ACS')", (now,),
+        ).lastrowid
+        rows = [
+            ("2.4.5 PEG_I", "2.4.5 PEG_I\nPEG_I defines the interval of an incremental PEG."),
+            ("2.4.5 PEG_I", "PEG_I syntax: PEG_I(peg, eng, dist)  Range: -2^31 to 2^31-1."),
+            ("9.1 EtherCAT 介绍", "EtherCAT 介绍：增量式编码器与分布式时钟。"),
+        ]
+        ids = {}
+        for seq, (title, body) in enumerate(rows):
+            cid = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, 110, ?, ?, 'test', 0, 'ready', ?)",
+                (mid, seq, title, body, f"peg{seq}", now),
+            ).lastrowid
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)", (body, cid))
+            ids.setdefault(title, cid)
+        conn.commit()
+
+        # 词条名识别：`peg` 要认到带下划线后缀的 `2.4.5 PEG_I`
+        assert rag_service._is_entry_name(conn, "peg")
+
+        ent = ids["2.4.5 PEG_I"]
+        chunks = rag_service.retrieve(conn, "增量式介绍下", {"mode": "all"}, top_k=3,
+                                      rerank={"enabled": False}, history_hint="peg")["chunks"]
+        assert ent in [c["id"] for c in chunks], "追问应带回上一轮主题的词条本体"
+    finally:
+        conn.close()
+
+
+def test_concept_entry_ignores_incidental_mention():
+    """参数块正文提到 "a JOG Command triggered by…" 不算词条本体。"""
+    entry = {"content": "J\nDefinition\nJog Command\nType\nCommand"}
+    param = {"content": "JOGSPD2\nDefinition\nJog Speed 2\nDescription\n"
+                        "Defines a speed for a JOG command triggered by a digital input."}
+    assert rag_service._concept_entry(entry, ["jog"])
+    assert not rag_service._concept_entry(param, ["jog"])
+
+
+def test_ascii_terms_strips_identifier_edges():
+    """`__main__` 这类带下划线的标识符要抽成 `main`，否则词闸永远打不中自己。"""
+    from app.services import textutil
+
+    assert textutil.ascii_terms("__main__什么意思") == ["main"]
+    assert textutil.ascii_terms("jog 指令怎么用") == ["jog"]
+    assert textutil.ascii_terms("how to use the VSD command") == ["VSD"]
+    assert textutil.ascii_terms("怎么设置轴的参数") == []
+
+
+def test_term_gate_matches_identifier_with_underscores():
+    """含 `__main__` 的块不能被词闸误杀（2026-11-29 回归）。"""
+    ranked = [
+        _chunk(1, 0, 0.9, "## main 的作用\nif __name__ == '__main__' 表示直接运行。", note="py-入门.md"),
+        _chunk(2, 0, 0.8, "现象：张力波动大", note="星河.md"),
+    ]
+    out = rag_service._select_with_coverage(ranked, 5, "__main__什么意思")
+    assert [c["id"] for c in out] == [1]
+
+
+def test_retrieve_dedupes_identical_content_across_manuals(client):
+    """同一份 PDF 重复入库（STX / CASD 副本）时，同一段内容只进一次 prompt。"""
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-11-29T00:00:00+00:00"
+        body = "J\nDefinition\nJog Command\nType\nCommand\nSyntax\nJ speed"
+        for mid, name in ((1, "STX"), (2, "CASD")):
+            cur = conn.execute(
+                "INSERT INTO manual (name, path, size, file_mtime, content_hash, status, progress, pages,"
+                " updated_at) VALUES (?, ?, 1, 1, ?, 'ready', 100, 10, ?)",
+                (name, f"C:/tmp/{name}.pdf", f"h{mid}", now),
+            )
+            cid = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content, content_hash,"
+                " model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, 0, 'J', 310, ?, ?, 'fts-only', 0, 'ready', ?)",
+                (cur.lastrowid, body, f"c{mid}", now),
+            ).lastrowid
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"J {body}", cid))
+        conn.commit()
+
+        result = rag_service.retrieve(conn, "J command", {"mode": "all"}, top_k=8,
+                                      min_similarity=0, rerank={"enabled": False, "model_path": "",
+                                                                "top_n": 30, "keep": 8})
+        got = [c for c in result["chunks"] if "Jog Command" in c["content"]]
+        assert len(got) == 1, "重复入库的同一段内容只应出现一次"
+    finally:
+        conn.close()
+
+
+def test_expand_siblings_only_for_entry_titles(client):
+    """补块只对词条级标题生效：`2.6.3 MASTER` 要补，`3. ACSPL+ Variables` 不能补。
+
+    章节级标题下挂着几十个互不相关的词条，按 seq 补下一条会补进别的变量
+    （实测查 RSNAP 时补出了同章节的无关变量）。
+    """
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-11-29T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, content_hash, status, progress, pages,"
+            " updated_at) VALUES ('ACSPL', 'C:/tmp/acsp.pdf', 1, 1, 'he', 'ready', 100, 10, ?)",
+            (now,),
+        ).lastrowid
+
+        def add(seq, title, body):
+            return conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content, content_hash,"
+                " model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, 149, ?, ?, 'fts-only', 0, 'ready', ?)",
+                (mid, seq, title, body, f"ch{seq}", now),
+            ).lastrowid
+
+        entry_desc = add(1, "2.6.3 MASTER", "Description\nMASTER defines master-slave motion")
+        entry_syn = add(2, "2.6.3 MASTER", "Syntax\nMASTER axis_MPOS=formula\nArguments\naxis_MPOS")
+        chap_a = add(3, "3. ACSPL+ Variables", "RSNAP is a real array.")
+        chap_b = add(4, "3. ACSPL+ Variables", "VSD is an integer variable, unrelated.")
+        conn.commit()
+
+        rows = conn.execute(
+            "SELECT id, note_path, title_path, content, source_type, manual_id, page FROM chunk"
+            " WHERE id IN (?, ?)", (entry_desc, chap_a),
+        ).fetchall()
+        out = rag_service._expand_siblings(conn, [dict(r) for r in rows], max_extra=2)
+        ids = [c["id"] for c in out]
+
+        assert entry_syn in ids, "词条级标题要补上 Syntax/Arguments 那一块"
+        assert chap_b not in ids, "章节级标题不能补，否则会补进无关词条"
+        assert ids.index(entry_syn) == ids.index(entry_desc) + 1, "补块要紧跟在词条块后面"
+    finally:
+        conn.close()
+
+
+def test_expand_siblings_includes_table_with_other_title(client):
+    """取值表被解析成另一个标题时，也要按 seq + 同页补进来（MFBDIR 实测，2026-11-30）。
+
+    背景：MFBDIR 定义块 279 字，0-15 取值表是下一块，但标题被解析成
+    `1.0.6 / Drive status`——按 title_path 找兄弟永远找不到，短查询就只能答
+    "本页未给出取值范围"。兜底补块必须只认「像表格的相邻块」，不能把相邻词条拖进来。
+    """
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-11-30T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, content_hash, status, progress, pages,"
+            " updated_at) VALUES ('STX', 'C:/tmp/stx.pdf', 1, 1, 'hs', 'ready', 100, 400, ?)",
+            (now,),
+        ).lastrowid
+
+        def add(seq, title, body, page=379):
+            return conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content, content_hash,"
+                " model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'fts-only', 0, 'ready', ?)",
+                (mid, seq, title, page, body, f"st{seq}", now),
+            ).lastrowid
+
+        entry = add(1, "MFBDIR", "MFBDIR\nDefinition\nMotor and Feedback Direction\nType\nVariable (R/W)")
+        table = add(2, "1.0.6 / Drive status",
+                    "Drive status\nDisabled\nRange\nMFBDIR\nSwap\nU-V\nSwap\nHalls\nDecoding\nInvert\nIndex\n"
+                    "0\nNo\nNo\nNo\nNo\n1\nYes\nNo\nNo\nNo")
+        prose = add(3, "3. ACSPL+ Variables", "RSNAP is a real array of integers used by the controller.")
+        conn.commit()
+
+        rows = conn.execute(
+            "SELECT id, note_path, title_path, content, source_type, manual_id, page FROM chunk WHERE id=?",
+            (entry,),
+        ).fetchall()
+        out = rag_service._expand_siblings(conn, [dict(r) for r in rows], max_extra=2)
+        ids = [c["id"] for c in out]
+
+        assert table in ids, "同页的取值表（标题不同）必须补进来"
+        assert prose not in ids, "成句的相邻词条不能补（只补像表格的块）"
+        # 补进来的块要沿用同一本手册（真实链路里还会继承 manual_name，供引用与分组使用）
+        assert out[1]["manual_id"] == mid
+    finally:
+        conn.close()
+
+
+def test_acs_is_not_a_focus_term():
+    """`ACS` 是手册里到处都有的产品名，不能留在检索焦点里（会顶出 PDOEXT 那类沾边块）。"""
+    from app.services import textutil
+
+    assert textutil.ascii_terms("ACS中的master") == ["master"]
+    assert textutil.ascii_terms("ACSPL+ 手册里的 JOG") == ["JOG"]
+
+
+def test_lowercase_command_name_resolved_from_entry_titles(client):
+    """小写输入的指令名也要走命令通道：按「标题末段是否为词条名」确认，不靠全大写。
+
+    回归 2026-11-29 用户反馈：问「ACS中的master」只返回第 691 页 PDOEXT
+    （"may be used with ACS DS402 products"），答成 DS402 主站概念；
+    而同问题只打 `master` 时能正常命中 2.6.3 MASTER 运动指令。
+    """
+    from app.db.database import connect
+    from app.services import textutil
+
+    conn = connect()
+    try:
+        now = "2026-11-29T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, content_hash, status, progress, pages,"
+            " updated_at) VALUES ('ACSPL', 'C:/tmp/acsp.pdf', 1, 1, 'hx', 'ready', 100, 10, ?)",
+            (now,),
+        ).lastrowid
+        rows = (
+            ("2.6.3 MASTER", "2.6.3 MASTER\nDescription\nMASTER defines master-slave motion"),
+            ("2.6.3 MASTER", "MASTER axis_MPOS=formula\nArguments\naxis MPOS"),
+            ("4.5.32 PDOEXT", "The PDOEXT command may be used with ACS DS402 products."),
+        )
+        for i, (title, body) in enumerate(rows):
+            cid = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content, content_hash,"
+                " model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, 149, ?, ?, 'fts-only', 0, 'ready', ?)",
+                (mid, i, title, body, f"cm{i}", now),
+            ).lastrowid
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (textutil.bigram_tokens(body), cid))
+        conn.commit()
+
+        assert rag_service._is_entry_name(conn, "master")
+        assert not rag_service._is_entry_name(conn, "pdoext"), "只有 1 条词条标题不算，避免误认"
+        assert rag_service._resolve_command_terms(conn, "ACS中的master") == ["master"]
+        assert rag_service._focus_query("ACS中的master", conn) == "master"
+    finally:
+        conn.close()

@@ -31,6 +31,8 @@ def test_config_masked() -> None:
 
 def test_brands_seeded() -> None:
     with _client() as client:
-        # 首次访问时品牌表为空属正常（预置数据由迁移/种子逻辑在业务实现阶段补）
+        # v8 迁移预置四项枚举，设置页与手册筛选共用
         resp = client.get("/api/brands")
         assert resp.status_code == 200
+        names = {b["name"] for b in resp.json()}
+        assert {"高创", "ACS", "正运动", "Agito"} <= names

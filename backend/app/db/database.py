@@ -17,10 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 def _load_extensions(conn: sqlite3.Connection) -> None:
-    # FTS5 随 CPython sqlite3 编译通常内置；校验可用性
+    # FTS5 随 CPython sqlite3 编译通常内置；校验可用性。
+    # 用内存库探测：在主库上建临时表会撞写锁（入库长事务期间），被误报成「FTS5 不可用」。
     try:
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(x)")
-        conn.execute("DROP TABLE IF EXISTS _fts_probe")
+        probe = sqlite3.connect(":memory:")
+        try:
+            probe.execute("CREATE VIRTUAL TABLE _fts_probe USING fts5(x)")
+        finally:
+            probe.close()
     except sqlite3.OperationalError:
         logger.warning("FTS5 不可用：请更换带 FTS5 的 SQLite 构建（混合检索关键词侧依赖）")
     # sqlite-vec：可选（V1 spike 结论决定是否启用）

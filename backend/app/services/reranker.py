@@ -16,9 +16,18 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# 打分算力参数（2026-11-29 性能修复）：compute_score 不传 max_length 时默认 512 token，
+# 而 chunk 正文 500-600 字几乎跑满，单线程 CPU 上每条约 2.7 秒——15 个候选就要 25s+，
+# 用户侧表现是「检索完成」之后长时间空转。
+# 实测（9 候选，单线程）512→24.6s、256→17.4s、192→12.8s、128→8.4s；192 与 512 在三组
+# 问题上 top3 排序完全一致，故取 192：覆盖标题+正文前段（主题所在），进 prompt 的仍是完整块。
+_SCORE_MAX_LENGTH = 192
+_SCORE_BATCH_SIZE = 8
 
 # 进程内单例：只加载一次
 _lock = threading.Lock()
@@ -63,6 +72,65 @@ def enabled(model_path: str) -> bool:
     return Path(model_path).is_dir()
 
 
+def _pair_scores(query: str, texts: list[str]) -> list[float] | None:
+    """批量打分，返回与 texts 同序的分数。
+
+    先按文本长度升序排列再分批：FlagEmbedding 每批会 padding 到批内最长序列，
+    长度接近的排在一起能减少无效 token（省算力，不改变打分结果）。
+    """
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    pairs = [[query, texts[i]] for i in order]
+    scores = _model.compute_score(
+        pairs,
+        normalize=True,
+        max_length=_SCORE_MAX_LENGTH,
+        batch_size=_SCORE_BATCH_SIZE,
+    )
+    if scores is None:
+        return None
+    if isinstance(scores, float):
+        scores = [scores]
+    out = [0.0] * len(texts)
+    for pos, idx in enumerate(order):
+        out[idx] = float(scores[pos])
+    return out
+
+
+def rerank_scored(query: str, candidates: list[dict], model_path: str) -> list[dict] | None:
+    """对**全部**候选打分并按分数降序返回（分数写入 rerank_score）。
+
+    与 rerank() 的区别：这里不截断。跨产品问答要按文档分配名额，必须拿到所有候选的
+    分数才能决定"每本手册派谁出场"，所以截断交给调用方（rag_service 的覆盖选择器）。
+    失败返回 None，由调用方降级为原召回顺序。
+    """
+    if not candidates:
+        return []
+    if not _ensure(model_path):
+        return None
+
+    # 打分输入：标题 + 正文（与向量化的输入口径一致，标题能代表块主题）
+    texts = [(c.get("title_path") or "") + "\n" + (c.get("content") or "") for c in candidates]
+    t0 = time.perf_counter()
+    try:
+        scores = _pair_scores(query, texts)
+        if scores is None:
+            return None
+        scored = list(zip(candidates, scores))
+        scored.sort(key=lambda x: float(x[1]), reverse=True)
+        out = []
+        for c, s in scored:
+            c["rerank_score"] = round(float(s), 4)
+            out.append(c)
+        logger.info(
+            "rerank 打分：%d 条，%.1fs（max_length=%d, batch=%d）",
+            len(texts), time.perf_counter() - t0, _SCORE_MAX_LENGTH, _SCORE_BATCH_SIZE,
+        )
+        return out
+    except Exception as e:  # noqa: BLE001 —— 推理失败降级为原顺序
+        logger.warning("rerank 推理失败，回退原顺序：%s", str(e)[:160])
+        return None
+
+
 def rerank(query: str, candidates: list[dict], model_path: str, keep: int) -> list[dict]:
     """对候选按 (query, 正文) 精排，返回按分数降序、最多 keep 条。
 
@@ -71,27 +139,10 @@ def rerank(query: str, candidates: list[dict], model_path: str, keep: int) -> li
     """
     if not candidates or keep <= 0:
         return candidates
-    if not _ensure(model_path):
+    scored = rerank_scored(query, candidates, model_path)
+    if scored is None:
         return candidates[:keep]
-
-    # 打分输入：标题 + 正文（与向量化的输入口径一致，标题能代表块主题）
-    texts = [(c.get("title_path") or "") + "\n" + (c.get("content") or "") for c in candidates]
-    try:
-        scores = _model.compute_score([[query, t] for t in texts], normalize=True)
-        if scores is None:
-            return candidates[:keep]
-        if isinstance(scores, float):
-            scores = [scores]
-        scored = list(zip(candidates, scores))
-        scored.sort(key=lambda x: float(x[1]), reverse=True)
-        out = [c for c, _ in scored[:keep]]
-        # 把分数写回，便于 debug / 前端引用展示
-        for c, s in scored[:keep]:
-            c["rerank_score"] = round(float(s), 4)
-        return out
-    except Exception as e:  # noqa: BLE001 —— 推理失败降级为原顺序
-        logger.warning("rerank 推理失败，回退原顺序：%s", str(e)[:160])
-        return candidates[:keep]
+    return scored[:keep]
 
 
 def load_error() -> str | None:

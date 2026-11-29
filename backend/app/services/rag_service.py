@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 
-from app.services import config_service, indexer, reranker, textutil
+from app.services import branding, config_service, indexer, reranker, textutil
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -25,7 +28,16 @@ logger = logging.getLogger(__name__)
 RRF_K = 60          # RRF 常数（业界默认）
 FTS_FETCH = 50      # 每路候选过取量（先过取再过滤 scope，避免 SQL 复杂化）
 VEC_FETCH = 50
+CMD_FETCH = 12      # 命令名精确匹配路：每个命令名最多补多少条候选
+CMD_WEIGHT = 1.8    # 命令路在 RRF 里的权重：词条命中要比 bigram 沾边更值钱
 DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
+
+# 跨产品覆盖（多手册问答）：同一功能在不同产品手册里名称/写法不同（ACSPL 的 JOG、
+# STX 的 J 命令、.NET 的 Jog Methods），纯按分数截断时名额会被相似度最高的一本吃满，
+# 其它产品永远进不了 prompt。这几项控制"每本文档保底 1 条、单本最多几条"。
+DOC_CAP = 3         # 单本文档最多进 prompt 的片段数
+DOC_REL_FLOOR = 0.45  # 保底门槛：该手册最佳块的分数 ≥ 全局最佳 × 此比例才保底
+CONCEPT_TAIL = r"\s*(?:command|commands|method|methods|function|functions|variable|variables|指令|命令|变量|函数)"
 
 # 同会话并发防护（04 文档 3.10）：单进程单用户，set 足够
 _generating: set[int] = set()
@@ -264,13 +276,17 @@ def _scope_predicate(conn, scope: dict) -> object:
 
     def pred(chunk: dict) -> bool:
         if mode == "brand":
-            # 手册按 brand 字段精确匹配；笔记侧仍按客户名近似（历史口径）
+            # 手册按 brand 字段精确匹配；笔记按「整篇标签 或 该块正文命中别名」（v9）。
+            # 客户名不再作为品牌依据（客户不会叫 ACS/高创），一篇售后笔记可同时属于多个品牌，
+            # 所以混合笔记里讲 ACS 的段落和讲 CDHD 的段落各归各家。
             brands = scope.get("brands") or []
             if not brands:
                 return False
             if chunk.get("manual_id"):
                 return chunk.get("manual_brand") in brands
-            return chunk.get("customer") in brands
+            if set(chunk.get("note_brands") or []) & set(brands):
+                return True
+            return branding.block_mentions(chunk.get("content") or "", brands)
         # current / project：客户或项目命中即纳入
         if customer and chunk.get("customer") == customer:
             return True
@@ -282,12 +298,24 @@ def _scope_predicate(conn, scope: dict) -> object:
 
 
 def _enrich(conn, rows: list[dict]) -> list[dict]:
-    """附展示字段：笔记取 customer/project，手册取名称/品牌（引用与提示词都要用）。"""
+    """附展示字段：笔记取 customer/project/品牌标签，手册取名称/品牌（引用与提示词都要用）。"""
     paths = {r["note_path"] for r in rows if r["note_path"]}
     info = {}
     for p in paths:
         row = conn.execute("SELECT customer, project_name FROM note_file WHERE path=?", (p,)).fetchone()
         info[p] = (row["customer"], row["project_name"]) if row else (None, None)
+
+    # 笔记品牌标签（v9）：整篇命中的品牌；块级命中在 _scope_predicate 里另算
+    note_brands: dict[str, list[str]] = {}
+    if paths:
+        marks = ",".join("?" * len(paths))
+        try:
+            for r in conn.execute(
+                f"SELECT note_path, brand FROM note_brand WHERE note_path IN ({marks})", tuple(paths)
+            ).fetchall():
+                note_brands.setdefault(r["note_path"], []).append(r["brand"])
+        except sqlite3.OperationalError:  # 老库尚未迁移 v9：按无标签处理，不阻断检索
+            logger.debug("note_brand 表不存在，跳过笔记品牌标签")
 
     manual_ids = {r["manual_id"] for r in rows if r.get("manual_id")}
     manuals: dict[int, tuple[str | None, str | None]] = {}
@@ -297,18 +325,529 @@ def _enrich(conn, rows: list[dict]) -> list[dict]:
 
     for r in rows:
         r["customer"], r["project"] = info.get(r["note_path"], (None, None))
+        r["note_brands"] = sorted(set(note_brands.get(r["note_path"], [])))
         r["manual_name"], r["manual_brand"] = manuals.get(r.get("manual_id"), (None, None))
     return rows
 
 
+# ---- 命令名精确匹配路（手册问答） ------------------------------------------------
+
+# 纯目录行：整块内容只有「编号 + 名字」（如 "3.8.46 RSNAP"），没有任何正文。
+# 旧索引里这类块有几百个，关键词命中率极高却毫无信息量。
+_TOC_ONLY_RE = re.compile(r"^\d{1,2}(?:\.\d{1,3}){0,3}\s*[A-Za-z][\w#.+-]{0,40}$")
+_TERM_BOUNDARY = r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])"
+# 标题侧放宽一档：词条带下划线后缀时也算本体——查 `peg` 要能认到 `2.4.5 PEG_I`（p110），
+# 严格边界把 `_` 当下划线标识符的一部分，整节都进不了"词条本体"那一组。
+_TERM_TITLE_BOUNDARY = r"(?<![A-Za-z0-9_]){}(?:_[A-Za-z0-9]+)?(?![A-Za-z0-9_])"
+
+
+_DOT_LEADER_RE = re.compile(r"[._]{4,}\s*\d{1,3}\s*$")
+
+
+def is_toc_only(chunk: dict) -> bool:
+    """判断是否是「目录块」：只有条目名/点引导行，没有任何正文。
+
+    两种形态，索引里各有几百块，关键词密度极高但信息量为零，
+    短指令查询时最容易被顶进 top3（实测查 `mfbdir` 时第 4 条是 p10 的目录页）：
+    1. 整块只有 1–2 行「编号 + 名字」（如 `3.8.46 RSNAP`）；
+    2. 点引导目录页（如 `MEMW .................... 371`），大部分行都是「名字 + 点 + 页码」。
+    入库侧只滤了第 1 种，第 2 种靠这里兜（13633 块里有 357 块属于此类）。
+    """
+    text = (chunk.get("content") or "").strip()
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if len(text) <= 80 and len(lines) <= 2 and all(_TOC_ONLY_RE.match(ln) for ln in lines):
+        return True
+    if len(lines) < 3:
+        return False
+    leaders = sum(1 for ln in lines if _DOT_LEADER_RE.search(ln))
+    return leaders / len(lines) >= 0.6
+
+
+# ---- 跨产品覆盖：多手册问答的名额分配 -----------------------------------------
+
+def _doc_key(chunk: dict) -> tuple:
+    """片段所属的「文档」：手册按 manual_id，笔记按路径。"""
+    if chunk.get("manual_id"):
+        return ("manual", chunk["manual_id"])
+    return ("note", chunk.get("note_path") or "")
+
+
+def _concept_entry(chunk: dict, terms: list[str]) -> bool:
+    """是否「把这个概念定义成命令/变量」的词条本体。
+
+    例：查 jog 时，STX 手册里的词条标题只有一个字母 J，正文却写着
+    "Definition: Jog Command"，标题匹配不上、向量也弱，靠这条规则把它认出来。
+
+    只看 Definition 紧跟的那一行（`Definition` 下一行以「概念词 + 命令/变量」开头）。
+    不这样收紧的话，参数块的正文里常有一句 "a JOG command triggered by…"，
+    会被误判成词条本体（实测 JOGSPD2 就是这种情况）。
+    """
+    if not terms:
+        return False
+    text = (chunk.get("content") or "")[:600]
+    m = re.search(r"(?:definition|定义)\s*[\n:：]+", text, re.IGNORECASE)
+    if not m:
+        return False
+    head = text[m.end():m.end() + 60]
+    return any(re.match(re.escape(t) + CONCEPT_TAIL, head, re.IGNORECASE) for t in terms)
+
+
+_ENTRY_TITLE_PREFIX = r"[\s0-9.\-–—·]*"   # 词条标题允许的编号前缀："2.6.3 MASTER" / "1 - Master"
+
+
+def _is_entry_name(conn, word: str) -> bool:
+    """这个（小写）词是否真是手册里的词条名——按标题形态确认，不靠词表硬编码。
+
+    为什么需要（2026-11-29 实测）：「ACS中的master」里 `master` 是小写，
+    `command_terms()` 只认全大写，命令通道直接空转；同时 `ACS` 作为全手册高频词
+    留在检索焦点里，把 "may be used with ACS DS402 products" 那段 PDOEXT 顶到第一，
+    最终只返回 1 条第 691 页的 PDOEXT，答案讲成 DS402 主站概念——而 2.6.3 MASTER
+    运动指令那一节（第 149 页）根本没进候选池。用户看到的就是"搜出来的和文档对不上"。
+
+    判据取标题末段是否为「编号 + 该词」：`2.6.3 MASTER`、`运动指令 / MASTER`、
+    `1 - Master` 都算；`Axis Parameters`、`4.5.32 PDOEXT` 不算。至少 2 条才算数，
+    避免正文顺带出现的普通名词被误当成词条。
+    """
+    if len(word) < 2:
+        return False
+    try:
+        rows = conn.execute(
+            "SELECT c.title_path FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
+            " WHERE chunk_fts MATCH ? ORDER BY rank LIMIT 40",
+            (f'"{word}"',),
+        ).fetchall()
+    except Exception as e:  # noqa: BLE001 —— 校验失败就退回保守行为
+        logger.warning("词条名校验失败（%s）：%s", word, e)
+        return False
+    pat = re.compile(_ENTRY_TITLE_PREFIX + re.escape(word) + r"\s*", re.IGNORECASE)
+    # 词条名常带后缀：`PEG_I`、`JOGSPD2`、`SETTLEA`。用户只敲词根（`peg`）时严格全匹配
+    # 会判定"不是词条"，命令通道直接空转——实测「peg」拿不到 2.4.5 PEG_I（p110）。
+    # 后缀匹配加长度闸：标题末段只比词根长 12 字以内才算词条，避免 "Set of ..." 这类
+    # 正文小标题被当成命令名，把整库沾边的块都拉进候选池。
+    loose = re.compile(_ENTRY_TITLE_PREFIX + re.escape(word) + r"(?:[^A-Za-z0-9].*)?", re.IGNORECASE)
+    hit = 0
+    near = 0
+    for r in rows:
+        last = (r["title_path"] or "").split("/")[-1].strip()
+        if not last:
+            continue
+        if pat.fullmatch(last):
+            hit += 1
+        elif len(last) <= len(word) + 12 and loose.fullmatch(last):
+            near += 1
+    return hit + near >= 2
+
+
+# 省略式追问：整句只有「详细介绍一下 / 继续说 / 展开下」这类指令词（可能带品牌词），
+# 没有给出主题。这类句子拿去检索全是噪声（「详细」「介绍」的 bigram 会命中一堆无关笔记），
+# 必须从上一轮提问继承主题——实测「jog」→「详细介绍下acs的」原地退化成讲 ACS 架构。
+_INSTRUCTION_RE = re.compile(
+    r"详细介绍|详细|介绍|说明|解释|讲解|讲|说说|说|写|给出|给|帮|我|一下|下|再|继续|展开|"
+    r"具体|补充|完整|系统|全部|都|还|有|和|与|及|这|那|它|其|关于|方面|内容|资料|"
+    r"怎么|怎样|如何|什么|哪些|用法|语法|参数|取值|范围|写法|示例|例子|区别|聊聊|看|"
+    r"的|了|呢|吗|吧|啊|呀|请"
+)
+
+
+def _is_topicless(question: str) -> bool:
+    """整句去掉品牌词和指令词后，是否已经没有实际主题（纯省略式追问）。"""
+    text = branding.strip_brand_names(question or "")
+    if not text:
+        return True
+    rest = _INSTRUCTION_RE.sub(" ", text)
+    rest = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", rest)
+    rest = "".join(rest.split())
+    return len(rest) <= 1
+
+
+# 第二类省略式追问：带限定词、但限定词不是手册里的命令名——「增量式介绍下」「说说增量式的」。
+# 这类句子只比纯省略句多三五个字，检索时同样立不住：查询「增量式介绍下」在英文手册里
+# 一个字都匹配不上，FTS 退化成「增量/量式/介绍」的 bigram，捞回一堆 EtherCAT 介绍、
+# 换相笔记（实测这轮只拿到 1 条 ASSIGNMARK 例子，ACS 手册 2.4.5 PEG_I 整节没进候选池）。
+# 判据：有追问动词、没有疑问词、剩下的限定语很短 → 视为「上一轮主题 + 这个限定语」。
+_FOLLOWUP_RE = re.compile(r"介绍|详细|说明|解释|讲解|讲讲|说说|展开|继续|补充|具体|完整|系统")
+_QUESTION_WORD_RE = re.compile(r"怎么|怎样|如何|为什么|为何|什么|哪|是否|能不能|可不可以|多少|几个")
+_QUALIFIER_MAX = 8
+
+
+def _needs_history_topic(question: str) -> bool:
+    """这轮问句是否要拼上上一轮主题再检索（纯省略句 / 带限定词的追问）。"""
+    if _is_topicless(question):
+        return True
+    text = question or ""
+    if not _FOLLOWUP_RE.search(text):
+        return False
+    if _QUESTION_WORD_RE.search(text):
+        return False   # 「换相怎么调」是新问题，不是追问上一轮
+    return 1 <= len(_qualifier(question)) <= _QUALIFIER_MAX
+
+
+def _qualifier(question: str) -> str:
+    """追问句里除了指令词之外剩下的限定语（「增量式介绍下」→「增量式」）。"""
+    rest = branding.strip_brand_names(question or "")
+    rest = _INSTRUCTION_RE.sub(" ", rest)
+    rest = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", rest)
+    return "".join(rest.split())
+
+
+def _resolve_command_terms(conn, question: str) -> list[str]:
+    """问题里的命令/变量名：全大写的直接认；小写词要能在手册标题里找到词条本体才认。
+
+    分两级是为了不把英文普通单词（motion/axis/how）当成命令名——那会让命令通道
+    把整库沾这个词的块都拉进候选，反而稀释排序。
+    """
+    terms = textutil.command_terms(question)
+    seen = {t.upper() for t in terms}
+    for word in textutil.ascii_terms(question, limit=5):
+        if len(terms) >= 3:
+            break
+        if word.upper() in seen:
+            continue
+        if _is_entry_name(conn, word):
+            seen.add(word.upper())
+            terms.append(word)
+    return terms
+
+
+def _focus_query(question: str, conn=None) -> str:
+    """检索用查询：从问句里抽出命令/变量名，剥掉「怎么用 / 不同手册分别怎么写」这类指令文字。
+
+    实测依据：同一段 "Table 3-22. Jog Methods"，用 `jog` 重排得 0.90，用整句
+    「jog 指令是怎么用的，不同产品手册里分别怎么写」只有 0.08——cross-encoder 会把
+    整句当成另一个问题，全库的分数被整体压低，最后只剩恰好同义的那条笔记能进榜。
+    抽不出命令名（纯中文问句）时原样返回，行为不变。
+    """
+    terms = (_resolve_command_terms(conn, question) if conn is not None
+             else textutil.command_terms(question))
+    if not terms:
+        # 没有命令/型号焦点时，剥掉「高创 / ACS / 正运动」这类品牌词再走 bigram：
+        # 这些词在手册正文里往往不存在，留在查询里会把 FTS 命中率压到 0。
+        cleaned = branding.strip_brand_names(question)
+        terms = textutil.ascii_terms(cleaned, limit=3)
+        return " ".join(terms) if terms else (cleaned or question or "")
+    return " ".join(terms)
+
+
+def _diversify(ranked: list[dict], limit: int, per_doc: int = 6) -> list[dict]:
+    """入池配比：送入 reranker 的候选里，单本文档最多 per_doc 条。
+
+    为什么需要：长问句（"jog 指令怎么用，不同产品手册分别怎么写"）里，笔记会命中一堆
+    通用 bigram（指令/手册/怎么），RRF 前 30 名可能全是笔记——手册连重排的机会都没有，
+    后面的「按文档覆盖」也就无从谈起。这里在截断前先按文档限流，保证每本都能进池。
+    """
+    if limit <= 0 or not ranked:
+        return []
+    out: list[dict] = []
+    used: dict[tuple, int] = {}
+    for c in ranked:
+        key = _doc_key(c)
+        if used.get(key, 0) >= per_doc:
+            continue
+        out.append(c)
+        used[key] = used.get(key, 0) + 1
+        if len(out) >= limit:
+            return out
+    # 文档数量少、配额没用完时，按原顺序补齐剩余名额
+    ids = {c["id"] for c in out}
+    for c in ranked:
+        if c["id"] in ids:
+            continue
+        out.append(c)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
+                          per_doc_cap: int = DOC_CAP,
+                          rel_floor: float = DOC_REL_FLOOR) -> list[dict]:
+    """按文档轮转取样：每本手册先派 1 条代表片段，再按分数补满，单本不超过 cap。
+
+    目的（跨产品问答）：同一功能在不同产品手册里叫法不同，只按分数截断时，
+    相似度最高的那一本会吃掉全部名额，其它产品的手册永远进不了 prompt。
+    这里保证「凡是有像样候选的文档，至少进 1 条」。
+
+    两道闸门，防止"为了覆盖把噪声塞给模型"：
+    1. 分数闸：该文档最佳块 ≥ 全局最佳 × rel_floor；
+    2. 词闸：问题里出现了命令/变量名时，进榜片段必须真的含这个词
+       （按词首匹配，`jog` 能命中的 `JOGSPD1` 也算，`SETTLEA` 不会拉进 `0 to 3`）。
+       纯中文问题没有这种词，闸门不生效，退回按分数排名。
+
+    代表片段的挑选：先找「概念定义块」（_concept_entry），再退回分数最高的块。
+    补位顺序：标题命中命令名的词条块优先，章节清单块靠后（避免整章变量表占满名额）。
+    """
+    if keep <= 0 or not ranked:
+        return []
+    if len({_doc_key(c) for c in ranked}) <= 1:
+        return ranked[:keep]
+
+    terms = textutil.command_terms(question) or textutil.ascii_terms(question)
+    terms = [t for t in terms if len(t) >= 2][:4]
+
+    def _squash(s: str) -> str:
+        """把非字母数字压成单个空格：`__main__` → `main`，`MST.#INTARGA` → `mst intarga`。
+
+        用它做词闸比较，才能兼顾 `JOGSPD1`（词首命中）与 `__main__`（前后有下划线）——
+        直接拿 `(?<![A-Za-z0-9_])` 做前置断言时，带下划线的标识符永远匹配不上。
+        """
+        return " " + re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip() + " "
+
+    def has_term(chunk: dict) -> bool:
+        """片段里是否出现问题中的命令名（词首匹配，兼容 JOGSPD1 / __main__ 这类写法）。"""
+        if not terms:
+            return True
+        text = _squash((chunk.get("title_path") or "") + "\n" + (chunk.get("content") or ""))
+        return any((" " + _squash(t).strip()) in text for t in terms if _squash(t).strip())
+
+    def _title_hits(chunk: dict) -> bool:
+        """标题末段里是否直接出现该命令名——命中说明这多半是词条本体本身。
+
+        为什么单独看标题：查 `RSNAP` 时，`3.8.46 RSNAP`（词条本体，205 字）会和
+        `3. ACSPL+ Variables`（整章变量清单，几百字、列了 RPOS/PPOS/PE… 顺便含 RSNAP）
+        一起进候选。清单块正文更长、又与章节标签高度同形，补位时更容易被选中，
+        最终 3 个名额里 2 个讲的是别的变量（2026-11-30 实测）。
+        """
+        if not terms:
+            return True
+        last = _squash((chunk.get("title_path") or "").split("/")[-1])
+        return any((" " + _squash(t).strip()) in last for t in terms if _squash(t).strip())
+
+    best_score = float(ranked[0].get("rerank_score") or 0.0)
+
+    # 各文档的代表片段（保持全局分数顺序）
+    reps: dict[tuple, dict] = {}
+    for c in ranked:
+        key = _doc_key(c)
+        if key not in reps:
+            reps[key] = c
+        elif _concept_entry(c, terms) and not _concept_entry(reps[key], terms):
+            reps[key] = c   # 找到更像「词条本体」的块，换掉代表
+
+    picked: list[dict] = []
+    picked_ids: set[int] = set()
+    used: dict[tuple, int] = {}
+
+    # 第一轮：合格文档各 1 条（分数闸 + 词闸）
+    for key, c in reps.items():
+        if best_score > 0 and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
+            continue  # 只沾到边
+        if not has_term(c):
+            continue  # 这本手册的候选里没有这个问题词
+        picked.append(c)
+        picked_ids.add(c["id"])
+        used[key] = 1
+        if len(picked) >= keep:
+            break
+
+    # 第二轮：按分数补满，单文档不超过 cap（同样受词闸约束）
+    # 补位顺序：标题里就写着这个命令名的块优先（词条本体），章节清单块排后面。
+    # 用稳定排序，组内仍保持分数从高到低；没有命令词时两组同级，顺序不变。
+    if len(picked) < keep:
+        ordered = sorted(ranked, key=lambda c: 0 if _title_hits(c) else 1)
+        for c in ordered:
+            if c["id"] in picked_ids:
+                continue
+            key = _doc_key(c)
+            if used.get(key, 0) >= per_doc_cap:
+                continue
+            if not has_term(c):
+                continue
+            if best_score > 0 and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
+                continue  # 补位也不收弱相关块
+            picked.append(c)
+            picked_ids.add(c["id"])
+            used[key] = used.get(key, 0) + 1
+            if len(picked) >= keep:
+                break
+
+    # 按分数排序返回：角标编号 [1][2] 与「最相关在前」一致
+    picked.sort(key=lambda c: -float(c.get("rerank_score") or 0.0))
+    return picked
+
+
+def _command_rows(conn, question: str, limit: int = CMD_FETCH) -> list[dict]:
+    """命令/变量名精确匹配：先用 FTS 取候选，再用词边界正则复核。
+
+    为什么单开一路：中文问题里的 bigram（"指令""怎么"）会把两三个字母的命令名
+    彻底淹没（实测「SD 指令怎么用」top3 全是无关内容）。这里只按命令名匹配，
+    并把「标题路径里就有这个词条名」的块排在前面——那通常就是手册里的词条本体。
+    """
+    terms = _resolve_command_terms(conn, question)
+    if not terms:
+        return []
+    picked: list[dict] = []
+    seen: set[int] = set()
+    for term in terms[:3]:
+        # IGNORECASE：小写输入的 `master` 要能命中正文的 "MASTER defines master-slave motion"
+        pat = re.compile(_TERM_BOUNDARY.format(re.escape(term)), re.IGNORECASE)
+        title_pat = re.compile(_TERM_TITLE_BOUNDARY.format(re.escape(term)), re.IGNORECASE)
+        try:
+            cand = conn.execute(
+                "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page"
+                " FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
+                " WHERE chunk_fts MATCH ? ORDER BY rank LIMIT 200",
+                (f'"{term}"',),
+            ).fetchall()
+        except Exception as e:  # noqa: BLE001 —— 命令路失败不影响常规两路
+            logger.warning("命令名检索失败（%s）：%s", term, e)
+            continue
+        head: list[dict] = []   # 标题路径命中 = 就是这个词条本身
+        tail: list[dict] = []
+        for r in cand:
+            d = dict(r)
+            if d["id"] in seen or is_toc_only(d):
+                continue
+            in_title = bool(d["title_path"] and title_pat.search(d["title_path"]))
+            if not in_title and not pat.search(d["content"] or ""):
+                continue
+            (head if in_title else tail).append(d)
+        for d in (head + tail)[:limit]:
+            seen.add(d["id"])
+            picked.append(d)
+    return _enrich(conn, picked)
+
+
+_ENTRY_ONLY_TITLE_RE = re.compile(r"[\s0-9.\-–—·]*[A-Za-z][A-Za-z0-9_+#.]*")
+
+
+def _is_entry_title(title_path: str) -> bool:
+    """标题末段是否是「词条级」标题（编号 + 单个标识符），如 `2.6.3 MASTER`、`3.8.46 RSNAP`。
+
+    补块只对词条级标题做。章节级标题（`3. ACSPL+ Variables`、`3.17 Jog Methods`）
+    下面挂着几十个互不相关的词条，按 seq 补下一条会补进毫不相干的变量
+    （实测查 RSNAP 时补出同章节的其它变量，2026-11-29）。
+    """
+    last = (title_path or "").split("/")[-1].strip()
+    return bool(last) and _ENTRY_ONLY_TITLE_RE.fullmatch(last) is not None
+
+
+def _looks_like_table(text: str) -> bool:
+    """粗判一块正文是不是「表格被拍平」的结果（多行短单元格）。
+
+    PDF 里的参数表被解析成一行一个单元格（`Swap` / `U-V` / `No`…），行数多且都很短。
+    用它做兜底补块的门槛，才不会把相邻的另一个词条正文（成句的长行）拖进来。
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) < 6:
+        return False
+    short = sum(1 for ln in lines if len(ln) <= 12)
+    return short / len(lines) >= 0.6
+
+
+def _seq_neighbours(conn, c: dict, span: int = 2) -> list[dict]:
+    """取同一手册里 seq 紧随其后、且像表格的块（标题可能完全不同）。
+
+    为什么需要（2026-11-30 实测）：MFBDIR 的定义块 18827 只有 279 字，0-15 取值表
+    是下一块 18828，但 PDF 解析把它的标题写成了 `1.0.6 / Drive status`——按 title_path
+    找兄弟块永远找不到，于是问 `mfbdir` 时模型只能答"本页未给出取值范围"。
+    同页（或下一页）的相邻块属于同一张参数表，按 seq 兜底补齐最可靠。
+    """
+    page = c.get("page")
+    try:
+        rows = conn.execute(
+            "SELECT id, note_path, title_path, content, source_type, manual_id, page, seq FROM chunk"
+            " WHERE manual_id=? AND seq > (SELECT seq FROM chunk WHERE id=?)"
+            " AND seq <= (SELECT seq FROM chunk WHERE id=?)+? ORDER BY seq",
+            (c["manual_id"], c["id"], c["id"], span),
+        ).fetchall()
+    except Exception as e:  # noqa: BLE001 —— 兜底补块失败不影响主结果
+        logger.warning("同页补块失败：%s", e)
+        return []
+    out: list[dict] = []
+    for r in rows:
+        nxt = dict(r)
+        # 只信任同页或紧接的下一页：再远就是别的词条/别的表了
+        if page and nxt.get("page") and not 0 <= (nxt["page"] - page) <= 1:
+            continue
+        if not _looks_like_table(nxt.get("content") or ""):
+            continue
+        out.append(nxt)
+    return out
+
+
+def _expand_siblings(conn, chunks: list[dict], max_extra: int = 3,
+                     max_chars: int = 2400) -> list[dict]:
+    """同一词条被切成多块时，补齐紧随其后的块（通常正是 Syntax / Arguments / 取值表）。
+
+    为什么需要（2026-11-29 实测）：2.6.3 MASTER 被切成 3 块——11205 是 Description，
+    11206 才是 Syntax + Arguments 表格。只取到 11205 时，模型只能如实说
+    "本次片段没有给出语法模板、参数定义"，用户对照左边 PDF 就会觉得"答得比文档少"。
+    相邻块属于同一节、内容连续，补进来代价小、收益直接。
+
+    两条补法（按可靠性排序）：
+    1. 同 title_path 的下一块——词条被切成 Description / Syntax 多块；
+    2. 同手册 seq 相邻 + 同页或下一页——表格续块被解析成别的标题时（MFBDIR 取值表）。
+
+    只在「本手册自己的词条块」上补，且全局最多 max_extra 条，避免 prompt 膨胀。
+    """
+    if not chunks:
+        return chunks
+    ids = {c["id"] for c in chunks}
+    out: list[dict] = []
+    extra = 0
+    added = 0
+    for c in chunks:
+        out.append(c)
+        if extra >= max_extra or not c.get("manual_id") or c.get("source_type") != "manual":
+            continue
+        if not _is_entry_title(c.get("title_path") or ""):
+            continue   # 章节级标题不补：同节下是一条条互不相关的词条
+
+        candidates: list[dict] = []
+        # 补法一：同节下一块
+        try:
+            rows = conn.execute(
+                "SELECT id, note_path, title_path, content, source_type, manual_id, page"
+                " FROM chunk WHERE manual_id=? AND title_path=? ORDER BY seq",
+                (c["manual_id"], c["title_path"] or ""),
+            ).fetchall()
+        except Exception as e:  # noqa: BLE001 —— 补块失败不影响主结果
+            logger.warning("同节补块失败：%s", e)
+            rows = []
+        pos = next((i for i, r in enumerate(rows) if r["id"] == c["id"]), None)
+        if pos is not None:
+            # 同节后续块全部纳入（由下面的 max_extra / max_chars 截断）：词条常被切成
+            # Description / Syntax / Arguments / Example 四块，只补 1 块时用户看到的就是
+            # "语法有、参数没有"。实测 2.4.5 PEG_I 是 5 块（11034–11038），只补到第 2 块时
+            # 模型答"last_point 未给出说明"。
+            candidates.extend(dict(r) for r in rows[pos + 1:])
+        # 补法二：表格续块（标题不同，只能靠 seq + 页码认亲）。只在定义块本身很短
+        # （说明语法/取值表被切到别处）时兜底，避免把相邻的另一个词条拖进来。
+        if len(c.get("content") or "") <= 600:
+            candidates.extend(_seq_neighbours(conn, c))
+
+        for nxt in candidates:
+            if extra >= max_extra or added >= max_chars:
+                break
+            if nxt["id"] in ids or is_toc_only(nxt):
+                continue
+            # 继承展示字段：补的块是直查出来的，没走 _enrich，不继承就会在 prompt 和引用里
+            # 退化成「手册《4》」「手册#4」，模型看不到手册名也就没法按手册分组。
+            nxt["manual_name"] = c.get("manual_name")
+            nxt["manual_brand"] = c.get("manual_brand")
+            nxt["customer"], nxt["project"] = c.get("customer"), c.get("project")
+            ids.add(nxt["id"])
+            out.append(nxt)
+            extra += 1
+            added += len(nxt.get("content") or "")
+    return out
+
+
 def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
-             min_similarity: float | None = None, rerank: dict | None = None) -> dict:
+             min_similarity: float | None = None, rerank: dict | None = None,
+             history_hint: str | None = None) -> dict:
     """混合检索：FTS + 向量双路 → RRF 融合 → scope 过滤 →（可选）reranker 精排。
 
     top_k / min_similarity 传 None 时读设置页配置（config.retrieval）。
     min_similarity 作用于**向量路**：余弦相似度低于阈值的候选在进 RRF 前就被丢掉，
     避免"沾边就进 prompt"；阈值 0 = 不设限（默认）。
     rerank：启用时先多召回一批（rerank_top_n），用本地 reranker 精排后取 rerank_keep 条。
+    history_hint：上一轮用户提问。本轮是省略式追问（「详细介绍下 ACS 的」）时，
+    把它拼回检索查询，主题才不会丢（实测不拼时这轮退化成讲 ACS 架构、完全没提 JOG）。
     """
     if top_k is None or min_similarity is None or rerank is None:
         params = config_service.retrieval_params(conn)
@@ -322,10 +861,26 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                 "keep": params["rerank_keep"],
             }
     pred = _scope_predicate(conn, scope)
+    # 省略式追问（「详细介绍下 ACS 的」「增量式介绍下」）本身立不住主题：把上一轮提问
+    # 拼回来再检索。本轮自己带命令名（`PEG_I`）时不拼——用户明确换了对象，以本轮为准。
+    search_q = question
+    qualifier = ""
+    if history_hint and not _resolve_command_terms(conn, question) \
+            and _needs_history_topic(question):
+        search_q = f"{history_hint.strip()} {question.strip()}"
+        qualifier = _qualifier(question)
+        logger.info("省略式追问，继承上一轮主题：%r → %r", question, search_q)
+    focus = _focus_query(search_q, conn)   # 检索用查询：命令名优先，剥掉「怎么用」这类指令文字
+    # 精排查询保留限定语：「peg」→「peg 增量式」。只拿 `peg` 去精排时，任何含 PEG 的段落
+    # 分数都很高，5.7.2.3 EnablePEG（C# 结构函数）会压过 2.4.5 PEG_I（增量 PEG 参数）——
+    # 实测 `peg` 精排 p908 得 0.94、p110 只有 0.80 落榜；带上限定语后 p110 与笔记 PEG_I 一起进前 3。
+    rerank_q = f"{focus} {qualifier}".strip() if qualifier else focus
 
     # 关键词路（FTS5，V2 spike phrase_expr：短语邻接 + token 精确）
+    # 用聚焦后的查询：长问句按整句切 bigram 时，笔记里的「指令/手册/怎么」会把名额占满，
+    # 手册里的词条反而进不了候选池（实测 ACSPL 的 2.6.2 JOG 就是这样丢的）。
     fts_rows: list[dict] = []
-    expr = textutil.phrase_expr(question)
+    expr = textutil.phrase_expr(focus or search_q)
     if expr:
         rows = conn.execute(
             "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page"
@@ -341,7 +896,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     has_vec = conn.execute("SELECT 1 FROM chunk_vec LIMIT 1").fetchone() is not None
     if has_vec:
         try:
-            qvec = indexer._embed_texts(conn, [question])  # 未配置返回 None（FTS-only 降级）
+            qvec = indexer._embed_texts(conn, [search_q])  # 未配置返回 None（FTS-only 降级）
             if qvec:
                 vector_used = True
                 qjson = json.dumps(qvec[0])
@@ -365,33 +920,59 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         except Exception as e:  # noqa: BLE001 —— 向量路失败降级为纯关键词（不阻断问答）
             logger.warning("向量检索失败，降级纯关键词：%s", e)
 
-    # RRF 融合（去重：同一 chunk 取两路中较优排名叠加）
+    # 命令/变量名精确匹配路（手册问答）：中文 bigram 会把 RSNAP / SD 这类短命令名淹没，
+    # 单开一路按词边界匹配，权重更高，命中词条本体时能直接顶到前面。
+    cmd_rows = _command_rows(conn, search_q)
+
+    # RRF 融合（去重：同一 chunk 取各路较优排名叠加）
     scores: dict[int, float] = {}
     first: dict[int, dict] = {}
-    for ranked in (fts_rows, vec_rows):
+    for ranked, weight in ((fts_rows, 1.0), (vec_rows, 1.0), (cmd_rows, CMD_WEIGHT)):
         for rank, chunk in enumerate(ranked):
             cid = chunk["id"]
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
+            scores[cid] = scores.get(cid, 0.0) + weight / (RRF_K + rank + 1)
             first.setdefault(cid, chunk)
 
     merged = []
     # 启用 rerank 时先多召回一批候选，供 reranker 精排；否则直接按 top_k 截
     fetch_limit = max(top_k, rerank["top_n"]) if rerank.get("enabled") else top_k
+    # 多收 4 倍：先按分数截断再谈"按文档配比"就晚了——长问句的前 30 名可能全是同一文档。
+    # 配比在下面的 _diversify / _select_with_coverage 里做。
+    collect_limit = fetch_limit * 4 if rerank.get("enabled") else fetch_limit
+    # 内容去重：同一份 PDF 被重复入库（如 STX 与其改名副本 CASD）时，
+    # 同一段内容会成对出现、白占名额，模型还会误当成两个产品分别说明。
+    # 按正文哈希去重，保留排名靠前的那一条（名字更准确的那本通常分更高）。
+    seen_text: set[str] = set()
     for cid, score in sorted(scores.items(), key=lambda kv: -kv[1]):
         chunk = first[cid]
         chunk["rrf_score"] = round(score, 6)
+        if is_toc_only(chunk):
+            continue  # 只有标题的目录块：不占 top_k，也别喂给模型
         if pred(chunk):
+            digest = textutil.content_hash_text(chunk.get("content") or "")
+            if digest in seen_text:
+                continue  # 其它手册里的同一段内容（重复入库的副本）
+            seen_text.add(digest)
             merged.append(chunk)
-        if len(merged) >= fetch_limit:
+        if len(merged) >= collect_limit:
             break
 
     if rerank.get("enabled") and len(merged) > 1:
         model_path = rerank.get("model_path") or ""
         if reranker.enabled(model_path):
+            # 先按文档限流再送重排：否则长问句的候选池会被单一文档（笔记/最像的那一本）占满
+            merged = _diversify(merged, fetch_limit)
             before = merged
-            merged = reranker.rerank(question, merged, model_path, rerank["keep"])
-            return {"chunks": merged, "vector_used": vector_used, "reranked": True,
-                    "rerank_candidates": len(before)}
+            # 重排只看命令名（追问时加上限定语），别让「怎么用」这类文字整体压分
+            scored = reranker.rerank_scored(rerank_q, merged, model_path)
+            if scored is not None:
+                # 精排后不直接截断，再按文档分配最终名额（跨产品覆盖）
+                merged = _select_with_coverage(scored, rerank["keep"], rerank_q)
+                merged = _expand_siblings(conn, merged)
+                return {"chunks": merged, "vector_used": vector_used, "reranked": True,
+                        "rerank_candidates": len(before)}
+    merged = _select_with_coverage(merged, top_k, rerank_q or search_q)
+    merged = _expand_siblings(conn, merged)
     return {"chunks": merged, "vector_used": vector_used, "reranked": False}
 
 
@@ -400,9 +981,24 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
 SYSTEM_PROMPT = (
     "你是售后知识库助手。回答规则：\n"
     "1. 结合下方对话历史理解用户的追问（如\"建议如何做\"指上一轮讨论的问题）；\n"
+    "1a. 省略式追问：本轮只说了\"详细介绍下 ACS 的\"\"继续说\"\"展开讲讲\"这类话、"
+    "没给出主题时，主题一律沿用上一轮的问题——上一轮问 JOG，本轮就是\"ACS 手册里的 JOG\"，"
+    "要直接讲这个主题在指定范围内的细节，不要重新理解成\"介绍这个品牌/这条产品线\"；"
+    "只加了一个限定词的追问（上一轮问 PEG，本轮说\"增量式介绍下\"）同理："
+    "讲的是\"上一轮主题里的这个限定部分\"（PEG 里的增量式 PEG_I），"
+    "要把该子项的语法、参数、取值、例子讲全，不要只泛泛提一句；\n"
+    "1b. 品牌沿用：会话里已经明确过品牌（用户说过\"ACS 的…\"、或选了品牌范围）时，"
+    "后续回答默认仍限这个品牌；只有本轮点名了别的品牌、或要求\"对比/各品牌/区别\"才切换；\n"
     "2. 事实依据仅来自本次提供的编号资料或对话历史中已检索过的资料；"
     "引用本次资料时在句末标注来源角标如 [1][2]（编号即资料编号）；\n"
-    "3. 两方面都不足以回答时，明确回答\"知识库中未找到相关依据\"，禁止编造。"
+    "3. 若资料来自多本不同产品的手册，按手册分组说明：同一功能在不同产品里"
+    "指令名/写法可能不同（如一本叫 JOG，另一本叫 J），要分别给出各自的手册名、"
+    "指令写法、语法、参数与取值范围，并指出差异；不要只讲其中一本，也不要因为"
+    "某本手册叫法不同就当成无关内容略过；\n"
+    "4. 对话历史里出现过同名但不同含义的内容时（例如上一轮把 master 讲成 DS402 主站，"
+    "本轮资料是 MASTER 运动指令），一律以本轮编号资料为准，不要沿用历史里的解释，"
+    "也不要拿历史的概念去套本轮资料；\n"
+    "5. 两方面都不足以回答时，明确回答\"知识库中未找到相关依据\"，禁止编造。"
 )
 
 HISTORY_TURNS = 10  # 默认携带的最近消息条数（约 5 轮；设置页 config.retrieval 可调，0 = 不记忆）
@@ -453,7 +1049,13 @@ def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None 
 # ---- 提问与流式生成（Q-14） -----------------------------------------------------
 
 def _llm_stream(conn, messages: list[dict]):
-    """OpenAI 兼容流式调用；未配置抛 ValueError。返回迭代器（delta 文本）。"""
+    """OpenAI 兼容流式调用；未配置抛 ValueError。
+
+    产出 `(kind, text)`：`("reasoning", ...)` 是思考型模型的思维链，`("content", ...)`
+    是正文。思考模型（deepseek-v4.1-flash / glm 等）常常先思考 30-60s 才出正文，
+    期间只推正文会让界面空等（用户以为卡死），所以把思维链也带出来给前端滚动展示。
+    落库只存正文，思维链不持久化。
+    """
     cfg = config_service.get_raw(conn, "llm")
     if not cfg.get("base_url") or not cfg.get("model"):
         raise ValueError("未配置 LLM 服务，请在设置页填写 base_url 与模型名")
@@ -467,20 +1069,45 @@ def _llm_stream(conn, messages: list[dict]):
         stream=True,
     )
     for event in stream:
-        if event.choices and event.choices[0].delta and event.choices[0].delta.content:
-            yield event.choices[0].delta.content
+        if not event.choices or not event.choices[0].delta:
+            continue
+        delta = event.choices[0].delta
+        # reasoning_content 是非 OpenAI 标准字段，不同客户端 SDK 暴露方式不同，兜底取属性
+        reasoning = getattr(delta, "reasoning_content", None)
+        if reasoning:
+            yield ("reasoning", reasoning)
+        if delta.content:
+            yield ("content", delta.content)
 
 
 def _insert_citations(conn, message_id: int, chunks: list[dict]) -> None:
+    """写入引用明细；遇到写锁重试，仍失败则抛出（由调用方降级保留答案）。
+
+    背景（2026-11-29）：手册入库是长事务，其间后台问答要写 rag_citation 会撞
+    `database is locked`，整轮回答被兜底成「生成失败」，答案白丢。这里重试几次，
+    调用方再把「引用失败」降级为无引用，别让已生成的正文蒸发。
+    """
     for seq, c in enumerate(chunks, 1):
-        conn.execute(
-            "INSERT INTO rag_citation (message_id, seq, source_type, source_name, chapter, page,"
-            " snippet, note_path, manual_id, chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (message_id, seq, c["source_type"],
-             c["note_path"] or (c.get("manual_name") or f"手册#{c['manual_id']}" if c["manual_id"] else "未知"),
-             c["title_path"], c["page"], c["content"][:200],
-             c["note_path"], c["manual_id"], c["id"]),
+        params = (
+            message_id, seq, c["source_type"],
+            c["note_path"] or ((c.get("manual_name") or f"手册#{c['manual_id']}") if c["manual_id"] else "未知"),
+            c["title_path"], c["page"], c["content"][:200],
+            c["note_path"], c["manual_id"], c["id"],
         )
+        for attempt in range(3):
+            try:
+                conn.execute(
+                    "INSERT INTO rag_citation (message_id, seq, source_type, source_name, chapter, page,"
+                    " snippet, note_path, manual_id, chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params,
+                )
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                    raise
+                if attempt == 2:
+                    raise
+                time.sleep(0.4 * (attempt + 1))
 
 
 def _finish_message(conn, message_id: int, session_id: int, content: str, model_id: str) -> None:
@@ -489,6 +1116,30 @@ def _finish_message(conn, message_id: int, session_id: int, content: str, model_
     )
     conn.execute("UPDATE rag_session SET updated_at=? WHERE id=?", (_now(), session_id))
     conn.commit()
+
+
+def _last_session_brand(conn, session_id: int) -> list[str]:
+    """本会话最近一次明确指定的品牌（提问里点名，或前端选了品牌范围）。
+
+    品牌粘性用：用户说过「高创的换相怎么调」之后，下一句「详细介绍下」不该掉回全库。
+    只看本会话的用户消息、从近到远找第一条 mode=brand 的。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT scope_json FROM rag_message WHERE session_id=? AND role='user'"
+            " ORDER BY id DESC LIMIT 20",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    for r in rows:
+        try:
+            sc = json.loads(r["scope_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if sc.get("mode") == "brand" and sc.get("brands"):
+            return [b for b in sc["brands"] if isinstance(b, str)][:4]
+    return []
 
 
 def ask(conn, session_id: int, question: str, scope: dict, conn_factory) -> dict:
@@ -507,15 +1158,23 @@ def ask(conn, session_id: int, question: str, scope: dict, conn_factory) -> dict
 
     now = _now()
     ctx_snap = current_context()
+    # 问题里出现「ACS 的… / CDHD 参数 / 正运动 AGE900」时自动收窄到对应品牌；
+    # 对比类问题保持全库，避免把跨品牌比较限成单品牌（FR-RAG-17）。
+    # carry：本会话此前指定过的品牌。用户说过「ACS 的…」之后，后续追问不重复品牌
+    # 也留在 ACS 里，直到本轮点名别的品牌（用户口径 2026-11-30）。
+    resolved_scope = branding.resolve_scope(
+        scope, question, known=branding.known_brands(conn), context=ctx_snap,
+        carry=_last_session_brand(conn, session_id),
+    )
     cur = conn.execute(
         "INSERT INTO rag_message (session_id, role, content, scope_json, context_json, created_at)"
         " VALUES (?, 'user', ?, ?, ?, ?)",
-        (session_id, question, json.dumps(scope, ensure_ascii=False), json.dumps(ctx_snap, ensure_ascii=False), now),
+        (session_id, question, json.dumps(resolved_scope, ensure_ascii=False), json.dumps(ctx_snap, ensure_ascii=False), now),
     )
     a_cur = conn.execute(
         "INSERT INTO rag_message (session_id, role, content, scope_json, context_json, created_at)"
         " VALUES (?, 'assistant', '', ?, ?, ?)",
-        (session_id, json.dumps(scope, ensure_ascii=False), json.dumps(ctx_snap, ensure_ascii=False), now),
+        (session_id, json.dumps(resolved_scope, ensure_ascii=False), json.dumps(ctx_snap, ensure_ascii=False), now),
     )
     message_id = a_cur.lastrowid
     user_message_id = cur.lastrowid
@@ -536,7 +1195,7 @@ def ask(conn, session_id: int, question: str, scope: dict, conn_factory) -> dict
 
     threading.Thread(
         target=_generate_worker, daemon=True, name=f"rag-gen-{message_id}",
-        args=(conn_factory, session_id, message_id, user_message_id, question, scope, ctx_snap),
+        args=(conn_factory, session_id, message_id, user_message_id, question, resolved_scope, ctx_snap),
     ).start()
     return {"message_id": message_id, "title": auto_title}
 
@@ -548,12 +1207,18 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
         conn = conn_factory()
         try:
             params = config_service.retrieval_params(conn)
+            # 历史先取：省略式追问（「详细介绍下 ACS 的」「增量式介绍下」）要靠上一轮提问补主题再检索。
+            # 取最近两条 user 提问：追问可能连续两轮都是省略句（"peg" → "增量式介绍下" → "再详细点"），
+            # 只取最后一条时后两轮都没有命令名，主题链会断。
+            history = _load_history(conn, session_id, user_message_id, params["history_turns"])
+            prevs = [m["content"] for m in history if m.get("role") == "user"][-2:]
+            prev_question = " ".join(p.strip() for p in prevs if p and p.strip()) or None
             result = retrieve(conn, question, scope, top_k=params["top_k"],
-                              min_similarity=params["min_similarity"])
+                              min_similarity=params["min_similarity"],
+                              history_hint=prev_question)
             chunks = result["chunks"]
             if result.get("reranked"):
                 logger.info("reranker 精排：%d 候选 → 取 %d 条", result.get("rerank_candidates", 0), len(chunks))
-            history = _load_history(conn, session_id, user_message_id, params["history_turns"])
 
             if not chunks and not history:
                 # 首问且无命中：无上下文可依托，直接明确未找到（不浪费 LLM 调用）
@@ -566,9 +1231,18 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             model_id = config_service.get_raw(conn, "llm").get("model") or "(unknown)"
             acc: list[str] = []
             try:
-                for delta in _llm_stream(conn, messages):
-                    acc.append(delta)
-                    broker.publish("rag.stream", {"message_id": message_id, "delta": delta, "done": False})
+                for item in _llm_stream(conn, messages):
+                    # 兼容两种产出：旧式纯文本（测试桩）与 (kind, text)；纯文本按正文处理
+                    kind, text = item if isinstance(item, tuple) else ("content", item)
+                    if not text:
+                        continue
+                    if kind == "reasoning":
+                        # 思维链只走 WS，不落库：它属于过程信息，不是答案内容
+                        broker.publish("rag.stream", {"message_id": message_id,
+                                                      "reasoning": text, "done": False})
+                        continue
+                    acc.append(text)
+                    broker.publish("rag.stream", {"message_id": message_id, "delta": text, "done": False})
             except ValueError as e:
                 _finish_message(conn, message_id, session_id, f"生成失败：{e}", "(config-error)")
                 broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True})
@@ -580,9 +1254,17 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 return
 
             content = "".join(acc)
-            conn.execute("BEGIN")
-            _insert_citations(conn, message_id, chunks)
-            conn.commit()
+            # 引用落库是「增强」不是「前提」：写不进去也要保住正文，最多这次没来源标签
+            try:
+                conn.execute("BEGIN")
+                _insert_citations(conn, message_id, chunks)
+                conn.commit()
+            except sqlite3.Error as e:  # noqa: BLE001 —— 含 database is locked
+                logger.warning("引用落库失败，本次回答保留正文、无来源标签：%s", str(e)[:160])
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             _finish_message(conn, message_id, session_id, content, model_id)
             broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True,
                                           "chunk_count": len(chunks)})

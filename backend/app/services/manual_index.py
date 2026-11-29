@@ -242,6 +242,8 @@ def index_manual(conn, manual_id: int) -> dict:
         if vectors is None
         else f"已入库 {len(pieces)} 块"
     )
+    if parsed.index_pages:
+        reason += f"；跳过目录/索引页 {parsed.index_pages} 页"
     broker.publish("manual.updated", {
         "manual_id": manual_id, "name": row["name"], "status": "ready",
         "chunks": len(pieces), "pages": parsed.pages, "replaced": removed,
@@ -256,6 +258,7 @@ def index_manual(conn, manual_id: int) -> dict:
         "title_paths": len(parsed.toc),
         "scanned": parsed.scanned,
         "engine": parsed.engine,
+        "index_pages": parsed.index_pages,
         "reason": reason,
     }
 
@@ -326,6 +329,8 @@ def _worker(conn_factory) -> None:
                         (_now(), task["id"]),
                     )
                     conn.commit()
+                    # 收尾时进度停在 95%（writing 阶段的值），前端会看成「差一点没完」
+                    _set_state(force=True, progress=100)
                 except Exception as e:  # noqa: BLE001 —— 单本失败不中断队列
                     logger.exception("手册入库失败：%s", task["manual_id"])
                     msg = str(e)[:500]

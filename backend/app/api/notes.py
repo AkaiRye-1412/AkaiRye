@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlite3 import Connection
 
 from app.api.deps import get_db
-from app.services import indexer, vault
+from app.services import branding, indexer, vault
 from app.ws.events import broker
 
 router = APIRouter(prefix="/api/notes", tags=["notes"])
@@ -78,7 +78,28 @@ def list_notes(
         if not vault.path_in_roots(r["path"], roots):
             continue
         out.append(r)
+    _attach_brands(conn, out)
     return out
+
+
+def _attach_brands(conn: Connection, rows: list[dict]) -> None:
+    """给笔记行附 brands（v9）：路径/标签/正文/人工四种来源去重后按品牌枚举排序。"""
+    if not rows:
+        return
+    paths = [r["path"] for r in rows]
+    marks = ",".join("?" * len(paths))
+    got: dict[str, set[str]] = {}
+    try:
+        for r in conn.execute(
+            f"SELECT note_path, brand FROM note_brand WHERE note_path IN ({marks})", tuple(paths)
+        ).fetchall():
+            got.setdefault(r["note_path"], set()).add(r["brand"])
+    except Exception:  # noqa: BLE001 —— 老库未迁移时不阻断列表
+        got = {}
+    order = branding.known_brands(conn)
+    for r in rows:
+        brands = got.get(r["path"], set())
+        r["brands"] = [b for b in order if b in brands] + sorted(brands - set(order))
 
 
 class CreateNoteBody(BaseModel):
@@ -142,6 +163,23 @@ def patch_meta(path: str, body: MetaBody, conn: Connection = Depends(get_db)) ->
         raise _to_409(exc) from exc
     except Exception as exc:  # noqa: BLE001
         raise _map_common(exc) from exc
+
+
+class BrandsBody(BaseModel):
+    brands: list[str] = []
+
+
+@router.post("/{path:path}/brands")
+def set_note_brands(path: str, body: BrandsBody, conn: Connection = Depends(get_db)) -> dict:
+    """人工指定笔记品牌（v9）：写 source='manual'，优先级高于自动打标，重算不会覆盖。
+
+    一篇笔记可有多个品牌（售后笔记可能同时写了 ACS 与高创设备）；传空数组即清空人工标签，
+    自动标签（路径/标签/正文）不受影响。
+    """
+    if conn.execute("SELECT 1 FROM note_file WHERE path=?", (path,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="note_not_found")
+    saved = branding.set_manual_brands(conn, path, body.brands)
+    return {"path": path, "manual": saved, "brands": branding.note_brands_of(conn, path)}
 
 
 @router.put("/{path:path}")

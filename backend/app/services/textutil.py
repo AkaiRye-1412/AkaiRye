@@ -66,6 +66,89 @@ def phrase_expr(q: str) -> str:
     return " OR ".join(out)
 
 
+# ---- 命令名抽取（手册问答：RSNAP / VSD / #SD / C2TIME） -------------------------
+# 与 SEG_RE 不同，这里允许 # . _ 出现在词首/词中（#SD、MST.#INTARGA、S_DCN）
+CMD_TOKEN_RE = re.compile(r"#?[A-Za-z][A-Za-z0-9_#.]{1,23}")
+
+# 大写但显然不是命令名的词（文档名、英文常用词、泛指词）
+CMD_STOP = {
+    "ACS", "ACSPL", "SPIIPLUS", "PDF", "API", "HTTP", "JSON", "OK", "NULL",
+    "HOW", "WHAT", "WHY", "WHEN", "WHERE", "THE", "AND", "FOR", "USE", "USED",
+    "COMMAND", "COMMANDS", "VARIABLE", "VARIABLES", "FUNCTION", "FUNCTIONS",
+    "GUIDE", "REFERENCE", "MANUAL", "DOC", "DOCS", "TODO", "NOTE",
+}
+
+
+# 小写英文词里的通用词：抽「检索焦点词」时剔除，避免拿 how/the/command 去打匹配
+TERM_STOP = {
+    "how", "what", "why", "when", "where", "which", "the", "and", "for", "use", "used",
+    "command", "commands", "variable", "variables", "function", "functions",
+    "manual", "guide", "reference", "with", "from", "about",
+    # 产品名/文档类型泛词：手册正文里到处都有（"may be used with ACS DS402 products"），
+    # 留在检索焦点里会把真正要问的词条压下去（实测 "ACS中的master" 只捞到 PDOEXT）
+    "acs", "acspl", "spiiplus", "pdf", "api", "http", "json",
+    "to", "of", "in", "on", "at", "is", "are", "was", "were", "be", "been",
+    "it", "this", "that", "these", "those", "a", "an", "or", "if", "then",
+    "can", "could", "do", "does", "did", "not", "no", "yes", "you", "your",
+    "have", "has", "had", "will", "would", "should", "shall", "may", "might",
+    "all", "any", "some", "more", "most", "than", "there", "here", "please",
+    "tell", "give", "show", "explain", "want", "need", "using", "between",
+}
+
+_ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,23}")
+
+
+def ascii_terms(text: str, limit: int = 4) -> list[str]:
+    """抽英文检索焦点词（小写也认，用于 `jog`、`__main__` 这类非全大写写法）。
+
+    与 command_terms 的区别：这里不要求全大写，但会把词首尾的 `_ . -` 剥掉——
+    `__main__` → `main`，否则拿 `main__` 去打词边界匹配永远打不中
+    （实测把含 `__main__` 的块整块过滤掉，2026-11-29）。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _ASCII_WORD_RE.finditer(text or ""):
+        word = m.group().strip("._-")
+        if len(word) < 2 or word.lower() in TERM_STOP:
+            continue
+        key = word.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(word)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def command_terms(text: str, limit: int = 4) -> list[str]:
+    """从问题里抽出「命令/变量名」候选，供精确匹配通道使用。
+
+    判据刻意保守——只认「全大写 token」（RSNAP/VSD/SD/C2TIME）或 `#` 开头的
+    命令（#SD）：中文问题里的英文小写词、英文句子的普通单词都不会被当成命令名，
+    否则会把整句英文都变成"命令"，反而稀释检索。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in CMD_TOKEN_RE.finditer(text or ""):
+        raw = m.group()
+        name = raw.lstrip("#")
+        if not (2 <= len(name) <= 24):
+            continue
+        if name.upper() in CMD_STOP:
+            continue
+        if not (raw.startswith("#") or name.isupper()):
+            continue
+        key = name.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _hard_cut(text: str, max_chars: int) -> list[str]:
     """单段就超长时按句末标点硬切（切不动才按字数切），保证块不会超过上限。
 

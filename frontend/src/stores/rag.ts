@@ -17,6 +17,8 @@ export interface StreamingMessage {
   id: number
   role: 'assistant'
   content: string
+  /** 思考型模型的思维链（只展示不落库）：正文未开始前用来填充空白 */
+  reasoning: string
   done: boolean
 }
 
@@ -161,8 +163,10 @@ export const useRagStore = defineStore('rag', () => {
     if (streamHandlerBound) return
     streamHandlerBound = true
     eventsSocket.on('rag.stream', (payload) => {
-      const p = payload as { message_id: number; delta: string; done: boolean }
+      const p = payload as { message_id: number; delta?: string; done: boolean; reasoning?: string }
       if (p.message_id !== streaming.value?.id) return
+      // 思维链帧（reasoning）先到：正文还没开始时先把思考过程显示出来，避免空等
+      if (p.reasoning) streaming.value.reasoning += p.reasoning
       if (p.delta) streaming.value.content += p.delta
       if (p.done) {
         // done 后 REST 补拉完整回答与引用（Q-14 对账口径）
@@ -273,7 +277,7 @@ export const useRagStore = defineStore('rag', () => {
           s.id === currentSessionId.value ? { ...s, title } : s,
         )
       }
-      streaming.value = { id: message_id, role: 'assistant', content: '', done: false }
+      streaming.value = { id: message_id, role: 'assistant', content: '', reasoning: '', done: false }
     } catch (e) {
       generating.value = false
       messages.value = messages.value.filter((m) => m.id > 0)

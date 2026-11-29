@@ -45,6 +45,18 @@ CREATE INDEX IF NOT EXISTS idx_note_file_status    ON note_file (status);
 CREATE INDEX IF NOT EXISTS idx_note_file_customer  ON note_file (customer);
 CREATE INDEX IF NOT EXISTS idx_note_file_idxstatus ON note_file (indexed_status);
 
+-- 3.2b 笔记品牌标签（v9）：多值，可来自路径/标签/正文/人工
+--   客户名不作为品牌依据（客户不会叫 ACS/高创）；一篇笔记可同时属于多个品牌。
+CREATE TABLE IF NOT EXISTS note_brand (
+    note_path   TEXT NOT NULL,
+    brand       TEXT NOT NULL,
+    source      TEXT NOT NULL CHECK (source IN ('path','tag','content','manual')),
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (note_path, brand, source)
+);
+CREATE INDEX IF NOT EXISTS idx_note_brand_brand ON note_brand (brand);
+CREATE INDEX IF NOT EXISTS idx_note_brand_path  ON note_brand (note_path);
+
 -- ============================================================
 -- 3.3 手册与队列分组
 -- ============================================================

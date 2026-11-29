@@ -14,7 +14,7 @@ from sqlite3 import Connection
 
 from app.api.deps import get_db
 from app.services import vault
-from app.api.notes import _map_common  # 复用售后笔记的异常映射
+from app.api.notes import _map_common, _attach_brands  # 复用售后笔记的异常映射与品牌标签
 
 router = APIRouter(prefix="/api/memos", tags=["memos"])
 
@@ -39,7 +39,9 @@ def list_memos(
         params.extend([like, like, like])
     sql += " ORDER BY updated_date DESC, path"
     rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-    return [r for r in rows if not vault.is_draft_path(conn, r["path"])]
+    out = [r for r in rows if not vault.is_draft_path(conn, r["path"])]
+    _attach_brands(conn, out)
+    return out
 
 
 class CreateMemoBody(BaseModel):

@@ -65,6 +65,12 @@ watch(
 )
 onUnmounted(stopThinkTimer)
 
+// 思维链只展示尾部：思考内容动辄几千字，全量渲染会拖慢滚动；取末 500 字足够看出进展
+const tailReasoning = computed(() => {
+  const r = rag.streaming?.reasoning || ''
+  return r.length > 500 ? `…${r.slice(-500)}` : r
+})
+
 // 消费全局提问（FR-HOME-02：首页顶部提问框回车 → 唤起面板并执行）
 watch(
   () => rag.pendingAsk,
@@ -482,10 +488,13 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
       </template>
 
       <div v-if="rag.streaming" class="msg assistant streaming">
-        <div v-if="!rag.streaming.content" class="thinking">
-          <span class="dots"><i /><i /><i /></span>
-          深度思考中{{ thinkSecs ? ` ${thinkSecs}s` : '' }}（检索完成，等待模型推理）
-        </div>
+        <template v-if="!rag.streaming.content">
+          <div class="thinking">
+            <span class="dots"><i /><i /><i /></span>
+            深度思考中{{ thinkSecs ? ` ${thinkSecs}s` : '' }}<template v-if="!rag.streaming.reasoning">（检索完成，等待模型推理）</template>
+          </div>
+          <div v-if="rag.streaming.reasoning" class="think-trace">{{ tailReasoning }}</div>
+        </template>
         <div v-else class="content md" v-html="renderMarkdown(rag.streaming.content)" />
       </div>
 
@@ -717,6 +726,20 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 }
 .thinking .dots i:nth-child(2) { animation-delay: 0.15s; }
 .thinking .dots i:nth-child(3) { animation-delay: 0.3s; }
+/* 思维链滚动区：正文未开始前显示模型正在想什么（不落库、不参与引用） */
+.think-trace {
+  margin-top: 6px;
+  padding-left: 9px;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 132px;
+  overflow: hidden;
+  opacity: 0.85;
+}
 @keyframes think-bounce {
   0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
   40% { transform: translateY(-4px); opacity: 1; }

@@ -40,6 +40,9 @@ const loading = ref(false)
 const loadError = ref('')
 const rootMissing = ref(false)
 const filter = ref<'' | 'ready' | 'unindexed' | 'processing' | 'error'>('')
+const brands = ref<string[]>([])
+/** 品牌筛选：''=全部，'__unknown__'=空品牌，其余为规范品牌名 */
+const brandFilter = ref('')
 const actingId = ref(0)
 const collapsed = ref<Set<string>>(new Set())
 
@@ -104,6 +107,11 @@ const filtered = computed(() => {
     if (filter.value) {
       if (m.scope === 'manual' && m.status === 'discovered') return false
       if (GROUP_OF[m.status] !== filter.value) return false
+    }
+    if (brandFilter.value === '__unknown__') {
+      if (m.brand) return false
+    } else if (brandFilter.value && m.brand !== brandFilter.value) {
+      return false
     }
     return true
   })
@@ -176,7 +184,7 @@ function signature(data: { total: number; groups: { name: string; items: PdfManu
   return (
     `${data.total}|` +
     data.groups
-      .map((g) => `${g.name}:${g.items.map((m) => `${m.id}/${m.status}/${m.chunks}`).join(',')}`)
+      .map((g) => `${g.name}:${g.items.map((m) => `${m.id}/${m.status}/${m.chunks}/${m.brand || ''}`).join(',')}`)
       .join('|')
   )
 }
@@ -198,6 +206,7 @@ async function refresh(showError = true, silent = false) {
   try {
     const data = await pdfApi.tree(kbScope.value ? 'kb' : undefined)
     rootPath.value = data.root
+    brands.value = data.brands || []
     const sig = signature(data)
     if (sig !== lastSig) {
       lastSig = sig
@@ -606,6 +615,34 @@ onUnmounted(() => {
             {{ f.label }}<em>{{ counts[f.key] }}</em>
           </button>
         </div>
+        <div class="pdf-brandbar">
+          <button
+            class="pdf-brand"
+            :class="{ active: brandFilter === '' }"
+            type="button"
+            @click="brandFilter = ''"
+          >
+            全部品牌
+          </button>
+          <button
+            v-for="b in brands"
+            :key="b"
+            class="pdf-brand"
+            :class="{ active: brandFilter === b }"
+            type="button"
+            @click="brandFilter = b"
+          >
+            {{ b }}
+          </button>
+          <button
+            class="pdf-brand"
+            :class="{ active: brandFilter === '__unknown__' }"
+            type="button"
+            @click="brandFilter = '__unknown__'"
+          >
+            未分类
+          </button>
+        </div>
       </div>
 
       <!-- 知识库页：还没有可入库的 PDF（入库范围由「数据库索引位置」决定） -->
@@ -733,7 +770,7 @@ onUnmounted(() => {
         <div v-if="!filtered.length" class="pdf-empty">
           <Icon name="file" :size="22" />
           <p v-if="!total">{{ kbScope ? '「数据库索引位置」里还没有 PDF' : '这个目录里还没有 PDF' }}</p>
-          <p v-else-if="filter">没有符合条件的手册</p>
+          <p v-else-if="filter || brandFilter">没有符合条件的手册</p>
           <p v-else>暂无手册</p>
         </div>
       </div>
@@ -951,6 +988,32 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .pdf-toolbar .seg { flex: none; }
+.pdf-brandbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.pdf-brand {
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pdf-brand:hover { border-color: var(--blue-line); color: var(--blue-ink); }
+.pdf-brand.active {
+  border-color: var(--blue-line);
+  background: var(--blue-soft);
+  color: var(--blue-ink);
+  font-weight: 500;
+}
 
 .pdf-progress { padding: 0 18px 10px; }
 .pp-head { display: flex; align-items: center; gap: 8px; font-size: 11px; margin-bottom: 5px; }

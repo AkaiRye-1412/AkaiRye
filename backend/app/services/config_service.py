@@ -3,6 +3,7 @@
 依据：04 文档 3.1（GET/PUT /api/config、test-llm、test-embedding）、api-rules 第 8 节。
 """
 
+import copy
 import json
 import logging
 from typing import Any
@@ -80,9 +81,14 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
 
 
 def load_all(conn) -> dict[str, Any]:
-    """读取全部配置；api_key 脱敏（NFR-SEC-03：密钥永不出后端）。"""
+    """读取全部配置；api_key 脱敏（NFR-SEC-03：密钥永不出后端）。
+
+    深拷贝 DEFAULT_CONFIG：`{k: dict(v)}` 只是浅拷贝，`embedding.cloud/ollama` 仍是
+    同一个对象，_migrate_embedding/_mask_secrets 会把 api_key 从全局默认里删掉，
+    下一次读取就 KeyError（实测串行跑测试必现）。
+    """
     rows = {r["key"]: json.loads(r["value_json"]) for r in conn.execute("SELECT key, value_json FROM config")}
-    merged = {k: dict(v) for k, v in DEFAULT_CONFIG.items()}
+    merged = copy.deepcopy(DEFAULT_CONFIG)
     for k, v in rows.items():
         merged.setdefault(k, {})
         if isinstance(v, dict) and isinstance(merged[k], dict):
@@ -97,7 +103,7 @@ def load_all(conn) -> dict[str, Any]:
 def get_raw(conn, key: str) -> dict[str, Any]:
     """内部读取单个配置的原始值（含 api_key 明文）——仅限后端内部使用（如测试连接）。"""
     row = conn.execute("SELECT value_json FROM config WHERE key = ?", (key,)).fetchone()
-    merged = dict(DEFAULT_CONFIG.get(key, {}))
+    merged = copy.deepcopy(DEFAULT_CONFIG.get(key, {}))
     if row is not None:
         merged.update(json.loads(row["value_json"]))
     if key == "embedding":

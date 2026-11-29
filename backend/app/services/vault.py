@@ -1146,7 +1146,7 @@ class VaultService:
                     return None
                 if p.is_relative_to(base):
                     return p.relative_to(base).as_posix()
-                for _k, ext in ext_dirs:  # 外部知识库目录 → 绝对 posix 路径作主键
+                for ext in ext_dirs:  # 外部知识库目录 → 绝对 posix 路径作主键
                     if p.is_relative_to(ext):
                         return p.as_posix()
                 return None

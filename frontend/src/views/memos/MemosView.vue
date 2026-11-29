@@ -26,6 +26,8 @@ interface MemoRow {
   summary: string | null
   updated_date: string | null
   file_mtime: number
+  /** v9：品牌标签（路径/标签/正文/人工四源合并，可多值） */
+  brands?: string[]
 }
 
 interface MemoDetail {
@@ -680,6 +682,7 @@ onUnmounted(() => {
                   <span class="mr-title">
                     <Icon name="file" :size="13" />
                     <span class="mr-title-text">{{ rowTitle(m) }}</span>
+                    <span v-for="b in m.brands || []" :key="b" class="brand-chip">{{ b }}</span>
                   </span>
                 </div>
                 <div class="mr-date">
@@ -1290,4 +1293,18 @@ onUnmounted(() => {
 
 .danger-ghost { color: var(--red); border-color: var(--line); }
 .danger-ghost:hover { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
+
+/* ---- 品牌标签（v9） ---- */
+.brand-chip {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--blue-ink);
+  background: var(--blue-soft);
+  border: 1px solid var(--blue-line);
+  white-space: nowrap;
+}
 </style>

@@ -123,6 +123,12 @@ export const notesApi = {
   ) => http.patch<Record<string, any>>(`/api/notes/${encodeURIComponent(path)}/meta`, body),
   reindex: (path: string) =>
     http.post<Record<string, any>>(`/api/notes/${encodeURIComponent(path)}/reindex`),
+  /** 人工指定笔记品牌（v9）：source=manual，优先级高于路径/标签/正文自动打标。 */
+  setBrands: (path: string, brands: string[]) =>
+    http.post<{ path: string; manual: string[]; brands: string[] }>(
+      `/api/notes/${encodeURIComponent(path)}/brands`,
+      { brands },
+    ),
   /** 删除笔记（FR-NOTE-12）：后端把文件移入 vault 的 .trash/，可还原。 */
   remove: (path: string) =>
     http.delete<{ deleted: boolean; path: string; trashed_to: string }>(
