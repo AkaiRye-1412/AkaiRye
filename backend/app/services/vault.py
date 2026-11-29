@@ -850,6 +850,96 @@ def create_memo(conn, title: str, body: str, folder: str) -> dict:
     return row
 
 
+# 草稿转存时：文件名尾巴上的日期（本地部署2026-11-28 → 本地部署）、正文开头的一级标题
+_DRAFT_DATE_SUFFIX = re.compile(r"\d{4}-\d{2}-\d{2}$")
+_DRAFT_H1_RE = re.compile(r"^\s{0,3}#\s+(.+?)\s*#*\s*$")
+
+
+def _draft_body_without_h1(text: str, title: str = "") -> str:
+    """去掉正文开头的标题行（标题由转存弹窗另给，避免出现两遍）。
+
+    草稿常见两种开头：写了 `# 标题`，或者直接写一行标题文字。后者在弹窗里被预填成
+    标题后，正文里那一行会重复，所以首行剥掉 Markdown 记号后与标题相同时也一并去掉。
+    """
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i < len(lines):
+        if _DRAFT_H1_RE.match(lines[i]):
+            i += 1
+        elif title and lines[i].strip().strip("#>*-+` \t") == title.strip():
+            i += 1
+        if i > 0:
+            while i < len(lines) and not lines[i].strip():
+                i += 1
+    return "\n".join(lines[i:]).strip()
+
+
+def promote_draft(conn, draft_path: str, title: str, folder: str) -> dict:
+    """把草稿箱的一张纸转存为个人笔记（note_type=memo），成功后删除原草稿。
+
+    - 目标目录必填（前端弹窗选，默认上次用过 / 主位置）；**同名直接抛 FileExistsError**，
+      由前端提示改名——转存是"升级成正式笔记"，不该悄悄加序号或覆盖既有笔记；
+    - 草稿是纯正文、没有 frontmatter，转存时补 `note_type: memo`，否则会被当成售后笔记；
+    - 正文开头的一级标题去掉，用弹窗里的标题重建，避免一篇里出现两个 H1；
+    - 顺序是「写新笔记 → 登记 note_file → 删草稿」，前两步任一步失败都不动原草稿。
+    """
+    from datetime import datetime, timezone
+
+    root = draft_dir(conn)
+    p = Path(draft_path)
+    src = p.resolve() if p.is_absolute() else (root / draft_path).resolve()
+    if not src.is_relative_to(root):
+        raise PathOutsideRoot(str(src))
+    if src.suffix.lower() != ".md":
+        raise ValueError("草稿必须是 .md 文件")
+    if not src.is_file():
+        raise FileNotFoundError(draft_path)
+
+    text = src.read_bytes().decode("utf-8", errors="replace")
+    title = (title or "").strip()
+    if not title:
+        # 没给标题：退回文件名，去掉日期尾巴（本地部署2026-11-28 → 本地部署）
+        title = _DRAFT_DATE_SUFFIX.sub("", src.stem).strip(" _-") or "未命名"
+
+    if folder and folder.strip():
+        abs_dir = Path(folder.strip()).expanduser().resolve()
+    else:
+        abs_dir = memo_roots(conn)[0]
+    abs_dir.mkdir(parents=True, exist_ok=True)
+    if not abs_dir.is_dir():
+        raise NotADirectoryError(str(abs_dir))
+
+    stem = re.sub(r'[\\/:*?"<>|\r\n]+', "-", title).strip(" .") or "未命名"
+    stem = stem.replace(" ", "_")
+    target = abs_dir / f"{stem}.md"
+    if target.exists():
+        raise FileExistsError(target.as_posix())
+
+    body = _draft_body_without_h1(text, title)
+    out = f"---\nnote_type: memo\n---\n\n# {title}\n"
+    if body:
+        out += f"\n{body}\n"
+    _write_text(target, out)
+
+    _ensure_memo_dir_whitelisted(conn, abs_dir)
+
+    try:
+        rel_key = target.relative_to(notes_dir(conn)).as_posix()
+    except ValueError:
+        rel_key = target.as_posix()
+    row = scan_file(
+        conn, target, rel_key, datetime.now(timezone.utc).isoformat(timespec="seconds"), "memo"
+    )
+    conn.commit()
+
+    # 新笔记已经落盘并登记完，再删草稿；删失败不影响转存结果
+    src.unlink(missing_ok=True)
+    broker.publish("note.changed", {"path": rel_key, "change": "created", "customer": None, "project": title})
+    return row
+
+
 def save_note(conn, rel: str, content: str, base_hash: str | None, force: bool) -> dict:
     """FR-NOTE-05 冲突语义：文件当前 hash ≠ 客户端加载时 hash 且未 force → 409 edit_conflict。
 

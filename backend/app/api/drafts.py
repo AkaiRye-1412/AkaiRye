@@ -45,6 +45,12 @@ class CreateDraftBody(BaseModel):
     content: str = ""
 
 
+class PromoteDraftBody(BaseModel):
+    path: str
+    title: str = ""
+    folder: str = ""
+
+
 def _draft_root(conn) -> Path:
     """草稿箱目录；vault 路径未配置时给明确提示（而不是 500）。"""
     try:
@@ -213,6 +219,33 @@ def create_draft(body: CreateDraftBody, conn: Connection = Depends(get_db)) -> d
     target = _unique_path(root, stem)
     target.write_bytes(body.content.encode("utf-8"))
     return {**_row(target, body.content), "content": body.content}
+
+
+@router.post("/promote")
+def promote_draft(body: PromoteDraftBody, conn: Connection = Depends(get_db)) -> dict:
+    """草稿转存为个人笔记（note_type=memo），成功后删除原草稿。
+
+    同名笔记已存在时不自动改名，返回 409 + 目标路径，由前端在弹窗里提示改名。
+    """
+    try:
+        row = vault.promote_draft(conn, body.path, body.title, body.folder)
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "path_conflict", "message": "同名笔记已存在，请改个标题", "path": str(exc)},
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail={"code": "draft_not_found", "message": "草稿不存在"}
+        ) from exc
+    except vault.PathOutsideRoot as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "path_outside_root", "message": "路径越出草稿箱目录"},
+        ) from exc
+    except (NotADirectoryError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_request", "message": str(exc)}) from exc
+    return {"note": row, "deleted": True, "draft_path": body.path}
 
 
 @router.put("")

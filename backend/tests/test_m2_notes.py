@@ -392,3 +392,66 @@ def test_create_memo_requires_folder(client):
     assert Path(row["path"]).name.startswith("无目录随手记")
     # 默认主位置 = vault_root/随手笔记
     assert "随手笔记" in Path(row["path"]).as_posix()
+
+
+def test_promote_draft_to_memo(client):
+    """草稿转存：写成 note_type=memo 的个人笔记、原草稿删除、同名冲突不覆盖且不删草稿。"""
+    c, tmp = client
+    memo_dir = Path(tempfile.mkdtemp(prefix="wb_test_promote_")).resolve()
+    try:
+        draft = c.post("/api/drafts", json={"content": "# 转存测试\n\n第一段。\n\n## 小节\n- 一\n"}).json()
+        assert Path(draft["path"]).name.startswith("转存测试")
+
+        resp = c.post(
+            "/api/drafts/promote",
+            json={"path": draft["path"], "title": "转存测试", "folder": str(memo_dir)},
+        )
+        assert resp.status_code == 200, resp.text
+        row = resp.json()["note"]
+        assert row["note_type"] == "memo"
+
+        target = Path(row["path"])
+        assert target.parent == memo_dir
+        text = target.read_text(encoding="utf-8")
+        assert text.startswith("---\nnote_type: memo\n---")
+        # 标题只出现一次（原草稿的 H1 被去掉，用弹窗标题重建）
+        assert text.count("# 转存测试") == 1
+        assert "第一段。" in text and "## 小节" in text
+
+        # 草稿已删除，历史列表里也没有
+        assert not Path(draft["path"]).exists()
+        assert draft["path"] not in {d["path"] for d in c.get("/api/drafts").json()}
+        # 进个人笔记列表，不进售后列表
+        assert row["path"] in {m["path"] for m in c.get("/api/memos").json()}
+        assert row["path"] not in {n["path"] for n in c.get("/api/notes").json()}
+
+        # 同名再转：409，且草稿必须留着（失败不能把纸吃掉）
+        draft2 = c.post("/api/drafts", json={"content": "# 转存测试\n\n第二张"}).json()
+        dup = c.post(
+            "/api/drafts/promote",
+            json={"path": draft2["path"], "title": "转存测试", "folder": str(memo_dir)},
+        )
+        assert dup.status_code == 409
+        assert dup.json()["error"]["code"] == "path_conflict"
+        assert Path(draft2["path"]).exists()
+        c.delete("/api/drafts", params={"path": draft2["path"]})
+    finally:
+        shutil.rmtree(memo_dir, ignore_errors=True)
+
+
+def test_promote_draft_plain_title_line(client):
+    """草稿首行没写 `#`、只是标题文字：转存后正文里不再重复同一行。"""
+    c, _ = client
+    memo_dir = Path(tempfile.mkdtemp(prefix="wb_test_promote2_")).resolve()
+    try:
+        draft = c.post("/api/drafts", json={"content": "纯标题行\n\n正文一句"}).json()
+        resp = c.post(
+            "/api/drafts/promote",
+            json={"path": draft["path"], "title": "纯标题行", "folder": str(memo_dir)},
+        )
+        assert resp.status_code == 200, resp.text
+        text = Path(resp.json()["note"]["path"]).read_text(encoding="utf-8")
+        assert text.count("纯标题行") == 1
+        assert "正文一句" in text
+    finally:
+        shutil.rmtree(memo_dir, ignore_errors=True)

@@ -8,10 +8,12 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { storeToRefs } from 'pinia'
+import { configApi } from '@/api'
 import { useDraftsStore } from '@/stores/drafts'
 import { useUiStore } from '@/stores/ui'
 import Icon from '@/components/Icon.vue'
 import LiveMarkdown from '@/components/LiveMarkdown.vue'
+import DraftPromoteModal from '@/components/DraftPromoteModal.vue'
 
 const drafts = useDraftsStore()
 const ui = useUiStore()
@@ -20,6 +22,22 @@ const { content, items, currentPath, savedAt, saving, error, loading } = storeTo
 const historyOpen = ref(false)
 const confirmPath = ref<string | null>(null)
 const editorEl = ref<InstanceType<typeof LiveMarkdown> | null>(null)
+
+/* ---- 移到个人笔记 ---- */
+const promoteOpen = ref(false)
+const promoteTitle = ref('')
+const promotePath = ref<string | null>(null)
+/** 个人笔记主位置（设置页第 1 个），弹窗默认目录；取不到就留空由后端兜底 */
+const memoRoot = ref('')
+
+async function loadMemoRoot() {
+  try {
+    const cfg = await configApi.getAll()
+    memoRoot.value = ((cfg?.paths?.memo_roots as string[]) || [])[0] || ''
+  } catch {
+    /* 读配置失败不影响转存：目录留空时后端写主位置 */
+  }
+}
 
 /** 占位提示（换行写在脚本里，避免模板属性里 &#10; 被解码成真换行） */
 const placeholderText =
@@ -54,6 +72,7 @@ const statusText = computed(() => {
 
 onMounted(async () => {
   await drafts.openPanel()
+  void loadMemoRoot()
   await nextTick()
   editorEl.value?.focus()
 })
@@ -103,6 +122,46 @@ function toggleHistory() {
 async function close() {
   await drafts.closePanel()
 }
+
+/** 草稿标题：首行非空、剥掉 Markdown 记号；没有就退回文件名去掉日期尾巴 */
+function draftTitle(): string {
+  const line = content.value
+    .split('\n')
+    .map((s) => s.trim())
+    .find(Boolean) || ''
+  const t = line
+    .replace(/^[#>*+`\-\s]+/, '')
+    .replace(/\s*#+$/, '')
+    .trim()
+  if (t) return t.slice(0, 40)
+  const name = (currentPath.value || '').split(/[\\/]/).pop() || ''
+  const stem = name.replace(/\.md$/i, '').replace(/\d{4}-\d{2}-\d{2}$/, '').trim()
+  return stem || '未命名'
+}
+
+/** 打开转存弹窗：先把纸面落盘（否则转存的是 0.8s 前的旧内容），再带着当前路径进弹窗 */
+async function openPromote() {
+  if (!content.value.trim()) {
+    ui.toast('info', '先写点内容再转存')
+    return
+  }
+  await drafts.flush()
+  if (!currentPath.value) {
+    ui.toast('error', '草稿还没保存成功，稍后再试')
+    return
+  }
+  promoteTitle.value = draftTitle()
+  promotePath.value = currentPath.value
+  promoteOpen.value = true
+  if (!memoRoot.value) void loadMemoRoot()
+}
+
+/** 转存成功：草稿文件已被后端删除，这里换一张空白纸，别让面板指着不存在的路径 */
+async function onPromoted(note: Record<string, any>) {
+  promoteOpen.value = false
+  await drafts.newSheet()
+  ui.toast('success', `已移到个人笔记：${note?.title || '未命名'}`)
+}
 </script>
 
 <template>
@@ -114,6 +173,14 @@ async function close() {
           草稿箱
         </span>
         <div class="head-right">
+          <button
+            class="icon-btn"
+            title="移到个人笔记"
+            :disabled="!content.trim()"
+            @click.stop="openPromote"
+          >
+            <Icon name="folder" :size="16" />
+          </button>
           <button
             class="icon-btn"
             :class="{ active: historyOpen }"
@@ -182,6 +249,15 @@ async function close() {
         @save="drafts.flush()"
       />
     </div>
+
+    <DraftPromoteModal
+      :open="promoteOpen"
+      :draft-path="promotePath"
+      :draft-title="promoteTitle"
+      :default-folder="memoRoot"
+      @close="promoteOpen = false"
+      @done="onPromoted"
+    />
   </div>
 </template>
 
@@ -232,6 +308,14 @@ async function close() {
 .icon-btn.active {
   background: var(--blue-soft);
   color: var(--blue-ink);
+}
+.icon-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.icon-btn:disabled:hover {
+  background: transparent;
+  color: inherit;
 }
 
 .draft-meta {

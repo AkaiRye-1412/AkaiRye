@@ -171,6 +171,12 @@ export const draftsApi = {
   save: (path: string, content: string) => http.put<DraftItem>('/api/drafts', { path, content }),
   remove: (path: string) =>
     http.delete<{ deleted: boolean; path: string }>(`/api/drafts?path=${encodeURIComponent(path)}`),
+  /** 草稿转存为个人笔记；同名冲突返回 path_conflict（409），由弹窗提示改名 */
+  promote: (body: { path: string; title: string; folder: string }) =>
+    http.post<{ note: Record<string, any>; deleted: boolean; draft_path: string }>(
+      '/api/drafts/promote',
+      body,
+    ),
 }
 
 export interface RagCitation {

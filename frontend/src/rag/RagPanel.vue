@@ -22,8 +22,6 @@ const router = useRouter()
 
 const draft = ref('')
 const listEl = ref<HTMLElement | null>(null)
-const menuOpen = ref(false)
-const menuEl = ref<HTMLElement | null>(null)
 // 会话选择用自绘下拉：原生 <select> 的弹层由浏览器绘制，
 // 在本工作台（预览面板 iframe / 缩放）里会飘到页面左上角。
 const sessOpen = ref(false)
@@ -84,11 +82,10 @@ watch(
   },
 )
 
-// 点击空白处关闭浮层（会话下拉 / 更多菜单）
+// 点击空白处关闭浮层（会话下拉）
 function onDocClick(e: MouseEvent) {
   const t = e.target as Node
   if (sessOpen.value && sessEl.value && !sessEl.value.contains(t)) sessOpen.value = false
-  if (menuOpen.value && menuEl.value && !menuEl.value.contains(t)) menuOpen.value = false
 }
 onMounted(async () => {
   document.addEventListener('click', onDocClick)
@@ -157,7 +154,6 @@ function shortTime(iso?: string): string {
 async function onNewSession() {
   if (rag.generating) return
   await rag.newSession()
-  menuOpen.value = false
   sessOpen.value = false
   draft.value = ''
   ui.toast('success', '已新建会话')
@@ -181,38 +177,25 @@ async function onClearCurrent() {
   ui.toast('success', `已清空当前会话（${cleared} 条消息）`)
 }
 
-async function onRenameSession() {
-  const s = rag.sessions.find((x) => x.id === rag.currentSessionId)
-  if (!s) {
-    ui.toast('info', '请先选择要重命名的会话')
+/** 列表内直接删除：不做二次确认，删完自动落到下一个会话，下拉保持展开方便连续删。 */
+async function onDeleteInline(id: number) {
+  const target = rag.sessions.find((x) => x.id === id)
+  if (!target) return
+  if (rag.generating && id === rag.currentSessionId) {
+    ui.toast('info', '这个会话正在生成回答，稍后再删')
     return
   }
-  const title = window.prompt('重命名会话', s.title)
-  if (title && title.trim()) {
-    await rag.renameSession(s.id, title.trim())
-    ui.toast('success', '已重命名')
-  }
-  menuOpen.value = false
-}
-
-async function onDeleteSession() {
-  const s = rag.sessions.find((x) => x.id === rag.currentSessionId)
-  if (!s) {
-    ui.toast('info', '请先选择要删除的会话')
-    return
-  }
-  menuOpen.value = false
-  if (window.confirm(`删除会话「${s.title}」及其全部消息？`)) {
-    await rag.deleteSession(s.id)
-    ui.toast('success', '会话已删除')
-  }
-}
-
-async function onClearAll() {
-  menuOpen.value = false
-  if (window.confirm('清空全部会话？此操作不可恢复。')) {
-    await rag.clearAllSessions()
-    ui.toast('success', '已清空全部会话')
+  const wasCurrent = rag.currentSessionId === id
+  await rag.deleteSession(id)
+  ui.toast('success', `已删除会话「${target.title}」`)
+  if (wasCurrent) {
+    const next = rag.sessions[0]
+    if (next) {
+      await rag.switchSession(next.id)
+      scrollToBottom()
+    } else {
+      draft.value = ''
+    }
   }
 }
 
@@ -353,22 +336,6 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
           <span v-if="rag.generating" class="busy-dot" title="正在生成" />
         </span>
         <div class="head-right">
-          <div ref="menuEl" class="more-wrap">
-            <button class="icon-btn" title="更多会话操作" @click.stop="menuOpen = !menuOpen">
-              <Icon name="more" :size="16" />
-            </button>
-            <div v-if="menuOpen" class="more-menu" @click.stop>
-              <button @click="onRenameSession">
-                <Icon name="edit" :size="14" />重命名当前会话
-              </button>
-              <button @click="onDeleteSession">
-                <Icon name="trash" :size="14" />删除当前会话
-              </button>
-              <button class="danger" @click="onClearAll">
-                <Icon name="eraser" :size="14" />清空全部会话
-              </button>
-            </div>
-          </div>
           <button class="icon-btn" title="收起面板（Alt+2）" @click="rag.panelOpen = false">
             <Icon name="chevronRight" :size="16" />
           </button>
@@ -390,12 +357,15 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
           </button>
 
           <div v-if="sessOpen" class="sess-menu" @click.stop>
-            <button
+            <div
               v-for="s in rag.sessions"
               :key="s.id"
               class="sess-item"
               :class="{ active: s.id === rag.currentSessionId }"
+              role="button"
+              tabindex="0"
               @click="pickSession(s.id)"
+              @keydown.enter="pickSession(s.id)"
             >
               <span class="sess-item-main">
                 <span class="t">{{ s.title }}</span>
@@ -407,7 +377,15 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
                 :size="13"
                 class="check"
               />
-            </button>
+              <button
+                class="sess-del"
+                title="删除这个会话"
+                aria-label="删除这个会话"
+                @click.stop="onDeleteInline(s.id)"
+              >
+                <Icon name="trash" :size="12" />
+              </button>
+            </div>
             <p v-if="!rag.sessions.length" class="sess-empty">
               还没有会话，点右侧「新建会话」开始
             </p>
@@ -622,47 +600,34 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   font-size: 12.5px;
   color: var(--ink-2);
   text-align: left;
+  cursor: pointer;
 }
 .sess-item:hover { background: #f4f3ee; color: var(--ink); }
 .sess-item.active { background: var(--blue-soft); color: var(--blue-ink); }
+.sess-item:focus-visible { outline: 2px solid var(--blue); outline-offset: -1px; }
 .sess-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .sess-item .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-item .d { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .sess-item .check { color: var(--blue); flex: none; }
-.sess-empty { margin: 0; padding: 8px 7px; font-size: 11.5px; color: var(--muted); }
-
-/* 更多菜单 */
-.more-wrap { position: relative; }
-.more-menu {
-  position: absolute;
-  top: 34px;
-  right: 0;
-  z-index: 30;
-  min-width: 168px;
-  padding: 5px;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: var(--shadow-pop);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.more-menu button {
-  display: flex;
+/* 每个会话后面的删除按钮：单击即删（无二次确认），平时低调、悬停变红 */
+.sess-del {
+  flex: none;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 8px;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   border: 0;
+  border-radius: 5px;
   background: transparent;
-  border-radius: 7px;
-  font-size: 12.5px;
-  color: var(--ink-2);
-  text-align: left;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.75;
 }
-.more-menu button:hover { background: #f4f3ee; color: var(--ink); }
-.more-menu button.danger { color: var(--red); }
-.more-menu button.danger:hover { background: var(--red-soft); }
+.sess-item:hover .sess-del { opacity: 1; }
+.sess-del:hover { background: #fdeaea; color: #c0392b; }
+.sess-empty { margin: 0; padding: 8px 7px; font-size: 11.5px; color: var(--muted); }
 
 /* ---- 范围切换 ---- */
 .scope-block { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-width: 0; }
