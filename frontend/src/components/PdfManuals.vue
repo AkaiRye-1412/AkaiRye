@@ -124,6 +124,26 @@ const visibleGroups = computed(() => {
     .filter((g) => g.items.length > 0)
 })
 
+/** 当前筛选下是否已全部折叠（决定表头按钮显示「折叠全部」还是「展开全部」） */
+const allFolded = computed(
+  () => visibleGroups.value.length > 0 && visibleGroups.value.every((g) => collapsed.value.has(g.name)),
+)
+
+/**
+ * 一键折叠 / 展开全部分组。
+ * 只动当前筛选后可见的分组，被品牌筛选藏起来的分组保持原状态，
+ * 清掉筛选后不会出现「一进来全关着」的意外。
+ */
+function toggleAllGroups() {
+  const next = new Set(collapsed.value)
+  if (allFolded.value) {
+    for (const g of visibleGroups.value) next.delete(g.name)
+  } else {
+    for (const g of visibleGroups.value) next.add(g.name)
+  }
+  collapsed.value = next
+}
+
 const pendingIds = computed(() =>
   all.value
     .filter(
@@ -672,7 +692,19 @@ onUnmounted(() => {
       </div>
 
       <div class="pdf-table-head">
-        <span>手册</span><span>状态</span><span>块数</span><span></span>
+        <span class="pth-main">
+          <span>手册</span>
+          <button
+            v-if="visibleGroups.length"
+            class="pth-fold"
+            type="button"
+            :title="allFolded ? '展开所有分组' : '折叠所有分组'"
+            @click="toggleAllGroups"
+          >
+            <Icon :name="allFolded ? 'chevronsUpDown' : 'chevronsDownUp'" :size="11" />
+          </button>
+        </span>
+        <span>状态</span><span>块数</span><span></span>
       </div>
 
       <div class="pdf-list" :class="{ loading }">
@@ -1050,6 +1082,30 @@ onUnmounted(() => {
   color: var(--muted);
 }
 .pdf-table-head span:nth-child(n + 2) { text-align: center; }
+/* 表头左侧：标题 + 一键折叠全部（纯图标，语义靠 title 提示） */
+.pdf-table-head .pth-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pth-fold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #fff;
+  font-size: 0;
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.pth-fold:hover {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue-ink);
+}
+.pth-fold svg { flex: none; }
 
 .pdf-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; transition: opacity 0.2s ease; }
 /* 嵌在知识库页里的紧凑模式：列表限高，避免手册多时把页面拉得很长 */
