@@ -503,7 +503,7 @@ async function confirmDelete() {
 /* ---------------- 编辑动作 ---------------- */
 function insertToday() {
   const tpl = `## ${todayStr()} 新问题标题\n**现象**：\n\n**排查**：\n\n**处理**：\n\n**结果**：\n\n**待跟进**：\n`
-  // 追加到笔记末尾：新小节写在最下方，不打乱已有「现象→配置→排查」的叙述顺序
+  // 追加到笔记末尾：新小节写在最下方，不打乱已有「配置→现象→排查」的叙述顺序
   const body = content.value.replace(/\s+$/, '')
   const next = body ? `${body}\n\n${tpl}` : tpl
   content.value = next
@@ -653,9 +653,9 @@ const newContentPreview = computed(() => {
     `# ${project}`,
     '',
     '> 售后支持卡片 |',
-    '## 现象',
-    '',
     '## 配置',
+    '',
+    '## 现象',
     '',
     '## 排查步骤',
     '',

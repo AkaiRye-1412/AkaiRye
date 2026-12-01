@@ -250,8 +250,8 @@ def new_note_template(customer: str, project_name: str, start_date: str) -> str:
     body = (
         f"# {project_name}\n\n"
         "> 售后支持卡片 |\n"
-        "## 现象\n\n"
         "## 配置\n\n"
+        "## 现象\n\n"
         "## 排查步骤\n\n"
         "## 注意：\n\n"
         "## 后续：\n"
