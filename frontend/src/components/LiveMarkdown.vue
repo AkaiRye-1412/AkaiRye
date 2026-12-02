@@ -366,8 +366,14 @@ function onWrapClick(ev: MouseEvent) {
   if (ev.target !== wrapEl.value) return
   const last = blocks.value.length - 1
   if (last < 0) return
-  if (editingId.value === blocks.value[last].id) return
-  void enterEdit(last, blocks.value[last].text.length)
+  const target = blocks.value[last]
+  if (editingId.value === target.id) {
+    // 正在这一段里写：留白处的点击会先把 textarea 弄失焦，这里把焦点还回去，
+    // 不然得再点一次才能继续打字（留白加高后这种误触会变常见）。
+    focusInput()
+    return
+  }
+  void enterEdit(last, target.text.length)
 }
 
 /* ---------------- 图片：粘贴 / 拖入 ---------------- */
@@ -533,7 +539,9 @@ defineExpose({ focus })
   border: 1px solid rgba(231, 229, 221, 0.9);
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.86);
-  padding: 14px 16px 22px;
+  /* 底部留白：纸面最后一行不该被钉在边框上。这块高度进入滚动区（不占可视区），
+     写到最后一行时仍可继续往下滚，让光标离开底边；点这块空白落到最后一段继续写。 */
+  padding: 14px 16px max(22px, 45vh);
   font-family: var(--font);
   font-size: 13.5px;
   line-height: 1.85;

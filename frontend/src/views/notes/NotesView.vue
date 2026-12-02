@@ -1604,7 +1604,9 @@ onUnmounted(() => {
   border: 0;
   outline: 0;
   resize: none;
-  padding: 14px 18px 28px;
+  /* 底部留白与草稿箱一致：textarea 的 padding 属于可滚动内容，
+     所以只是「能继续往下滚」，不会挤掉可视区。 */
+  padding: 14px 18px max(28px, 45vh);
   font-family: var(--mono);
   font-size: 12.6px;
   line-height: 1.9;
