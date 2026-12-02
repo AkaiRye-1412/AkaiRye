@@ -109,14 +109,36 @@ function restoreMath(html: string, math: string[]): string {
   return html.replace(MATH_TOKEN_RE, (m, i) => math[Number(i)] ?? m)
 }
 
+const ATTACH_NAME_RE = /^[0-9a-f]{16}\.(?:png|jpg|webp|gif)$/i
+
+/**
+ * 把正文里的本地图片地址换成同源接口地址。
+ *
+ * 两种都要认：
+ * - `_attachments/2026/<sha>.webp`（当前写法）：vault 相对路径，Obsidian 原生可解析，
+ *   本站按文件名换成 `/api/attachments/<sha>.webp`。只取 basename 是因为文件名内容寻址、
+ *   全局唯一，所以不需要知道它落在哪一年。
+ * - `attachment://<sha>.webp`（早期写法）：老笔记/老草稿里还有，保留兼容。
+ *
+ * 必须在 DOMPurify **之前**做：消毒器只放行 http/https/mailto/tel 与相对地址，
+ * 未知协议会被整条剥掉，图就静默消失了。
+ */
+function rewriteLocalImages(html: string): string {
+  const out = html.replace(/(src|href)="attachment:\/\//g, '$1="/api/attachments/')
+  return out.replace(
+    /(src|href)="((?:\.{1,2}\/)*_attachments\/[^"]*)"/g,
+    (whole, attr: string, p: string) => {
+      const name = p.split('/').pop() ?? ''
+      return ATTACH_NAME_RE.test(name) ? `${attr}="/api/attachments/${name}"` : whole
+    },
+  )
+}
+
 export function renderMarkdown(text: string): string {
   if (!text) return ''
   const { text: stashed, math } = extractMath(text)
   const html = marked.parse(stashed, { async: false })
-  // 本地图片协议 attachment://<sha>.png → 同源地址。必须在消毒**前**换：
-  // DOMPurify 只认 http/https/mailto/tel 与相对地址，未知协议会被当成危险 src 整条剥掉。
-  const withLocal = html.replace(/(src|href)="attachment:\/\//g, '$1="/api/attachments/')
-  const safe = DOMPurify.sanitize(withLocal, {
+  const safe = DOMPurify.sanitize(rewriteLocalImages(html), {
     FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input'],
     ADD_ATTR: ['target'],
   })

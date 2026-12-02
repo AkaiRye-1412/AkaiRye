@@ -1,6 +1,7 @@
 """附件（图片）测试：内容寻址落盘、去重、类型白名单、路径安全、与索引的隔离。"""
 
 import base64
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -51,7 +52,8 @@ def test_upload_saves_content_addressed_file(client):
     row = r.json()
     # 内容寻址：文件名 = sha256 前 16 位 + 后缀
     assert len(row["name"]) == 20 and row["name"].endswith(".png")
-    assert row["md"] == f"![截图](attachment://{row['name']})"
+    # 正文写 vault 相对路径（Obsidian 能直接解析），而不是 attachment:// 自定义协议
+    assert re.fullmatch(rf"!\[截图\]\(_attachments/\d{{4}}/{row['name']}\)", row["md"]), row["md"]
     assert row["url"] == f"/api/attachments/{row['name']}"
     assert row["deduped"] is False
 

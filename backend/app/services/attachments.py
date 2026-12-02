@@ -6,9 +6,14 @@
 - 内容寻址天然幂等：两台机器各贴同一张图，算出的文件名一样，云盘自动合并，
   不会产出「截图 (1).png」这种冲突副本。
 
-md 里写 `![](attachment://<sha>.png)`，不写相对路径：
-草稿转笔记（`vault.promote_draft`）会移动文件并按标题改名，相对路径一改就断，
-内容地址不会。代价是拿到 Obsidian 里看不到图——这是明确取舍。
+md 里写 `![](<vault 相对路径>)`，即 `_attachments/2026/<sha>.webp`：
+- **Obsidian 认得**：它按「相对当前笔记 → 再按 vault 根路径」两段解析，
+  路径带 `_attachments/` 前缀就能在整棵树里定位到唯一的那个文件；
+  写 `attachment://` 这类自定义协议则只有本站渲染器认识，外部编辑器一律裂图。
+- **不写「相对当前笔记」的 `../..`**：草稿转笔记（`vault.promote_draft`）会移动文件
+  并按标题改名，层级一变 `../..` 就指错；vault 根相对路径与位置无关。
+- 文件名本身是内容寻址（sha256 前 16 位），全局唯一，所以本站渲染时只取 basename
+  换成 `/api/attachments/<name>` 即可，不需要知道它落在哪一年。
 
 DB 的 `attachment` 表只做元数据（孤儿清理、统计），**读取不依赖它**：
 换机器只搬 vault 不搬库，图片照样能显示。
@@ -85,18 +90,29 @@ def find(conn, name: str) -> Path | None:
 
 
 def _alt_of(orig_name: str) -> str:
-    """图片 alt：取原文件名主干，去掉会截断 markdown 的字符。"""
+    """图片 alt：取原文件名主干，去掉会截断 markdown 的字符。
+
+    剪贴板来的 File.name 往往是一串 sha（Chrome 给 blob 起的名字），
+    直接当 alt 会在 Obsidian/WPS 里显示成一行乱码，这种情况换成「截图」。
+    """
     stem = Path(orig_name or "").stem
     stem = re.sub(r"[\[\]()\r\n]+", " ", stem).strip()
-    return stem[:40]
+    if re.fullmatch(r"[0-9a-f]{16,}", stem, re.I):
+        stem = "截图"
+    return stem[:40] or "图片"
+
+
+def _rel_to_vault(conn, path: Path) -> str:
+    """vault 根相对路径（posix）。正文里写它：Obsidian 按 vault 根能解析，本站渲染再换接口地址。"""
+    try:
+        return path.relative_to(vault.vault_root(conn)).as_posix()
+    except (ValueError, KeyError, OSError):
+        return path.as_posix()
 
 
 def _record(conn, name: str, target: Path, mime: str, size: int, orig_name: str) -> None:
     """记元数据（幂等）。表只用于统计与孤儿清理，缺行不影响图片显示。"""
-    try:
-        rel = target.relative_to(vault.vault_root(conn)).as_posix()
-    except (ValueError, KeyError, OSError):
-        rel = target.as_posix()
+    rel = _rel_to_vault(conn, target)
     conn.execute(
         "INSERT OR IGNORE INTO attachment (name, rel_path, mime, size, orig_name, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -136,10 +152,12 @@ def save(conn, data: bytes, mime: str, orig_name: str = "") -> dict:
 
     _record(conn, name, target, mime, len(data), orig_name)
     alt = _alt_of(orig_name)
+    # 正文写 vault 相对路径而非 attachment://：同一份 md 在 Obsidian 里也能直接显示。
+    # 文件名全局唯一，本站渲染时只取 basename 就能换成 /api/attachments/<name>。
     return {
         "name": name,
         "url": f"/api/attachments/{name}",
-        "md": f"![{alt}](attachment://{name})",
+        "md": f"![{alt}]({_rel_to_vault(conn, target)})",
         "mime": mime,
         "size": len(data),
         "deduped": deduped,

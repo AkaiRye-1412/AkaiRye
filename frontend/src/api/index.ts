@@ -164,12 +164,12 @@ export interface DraftItem {
   content?: string
 }
 
-/** 附件（图片）：内容寻址存储，md 里写 attachment://<name> */
+/** 附件（图片）：内容寻址存储，md 里写 vault 相对路径 `_attachments/<年>/<name>` */
 export interface AttachmentItem {
   name: string
   /** 同源直出地址（预览/调试用；正文里请用 md 字段） */
   url: string
-  /** 可直接插进正文的 markdown：![原名](attachment://xxx.png) */
+  /** 可直接插进正文的 markdown：![原名](_attachments/2026/xxx.webp)，Obsidian 也认 */
   md: string
   mime: string
   size: number
