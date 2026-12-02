@@ -27,25 +27,70 @@ logger = logging.getLogger(__name__)
 # 实测（9 候选，单线程）512→24.6s、256→17.4s、192→12.8s、128→8.4s；192 与 512 在三组
 # 问题上 top3 排序完全一致，故取 192：覆盖标题+正文前段（主题所在），进 prompt 的仍是完整块。
 _SCORE_MAX_LENGTH = 192
-_SCORE_BATCH_SIZE = 8
+_SCORE_BATCH_SIZE = 8        # CPU 基准：批再大只会增加 padding 浪费
+_SCORE_BATCH_SIZE_GPU = 32   # GPU 上批大能摊薄 kernel 启动开销（16G 显存跑 32 很宽裕）
 
 # 进程内单例：只加载一次
 _lock = threading.Lock()
 _model = None
 _model_path: str | None = None
 _load_error: str | None = None
+_device: str | None = None  # "cuda" / "cpu"，探测一次后固定
+
+
+def _device_name() -> str:
+    """本机实际可用的推理设备。
+
+    torch 若装成 CPU 构建（`+cpu` 后缀），`cuda.is_available()` 恒为 False，
+    这里会稳定返回 cpu——不会因为机器上有显卡就误判。
+    """
+    global _device
+    if _device is None:
+        try:
+            import torch
+
+            _device = "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:  # noqa: BLE001 —— 探测失败一律按 CPU 处理，不影响功能
+            _device = "cpu"
+    return _device
+
+
+def _score_batch_size() -> int:
+    return _SCORE_BATCH_SIZE_GPU if _device_name() == "cuda" else _SCORE_BATCH_SIZE
 
 
 def _load(model_path: str):
-    """加载 FlagReranker（import 在这里才发生，避免冷启动拖慢主进程）。"""
-    global _model, _model_path, _load_error
+    """加载 FlagReranker（import 在这里才发生，避免冷启动拖慢主进程）。
+
+    有 CUDA 就走 GPU + fp16；GPU 侧加载失败（驱动不匹配、显存不足）时自动回落 CPU，
+    保证「有显卡的机器更快、没显卡的机器照常能用」——换机器不需要改代码。
+    """
+    global _model, _model_path, _load_error, _device
     try:
         from FlagEmbedding import FlagReranker  # 重依赖，惰性 import
 
-        _model = FlagReranker(model_path, use_fp16=False)
+        dev = _device_name()
+        try:
+            _model = FlagReranker(
+                model_path,
+                use_fp16=(dev == "cuda"),
+                devices="cuda:0" if dev == "cuda" else "cpu",
+            )
+        except Exception as e_gpu:  # noqa: BLE001
+            if dev != "cuda":
+                raise
+            logger.warning(
+                "reranker 在 GPU 上加载失败，回落到 CPU：%s: %s（%s）",
+                type(e_gpu).__name__, e_gpu, dev,
+            )
+            _device = "cpu"
+            _model = FlagReranker(model_path, use_fp16=False, devices="cpu")
         _model_path = model_path
         _load_error = None
-        logger.info("reranker 已加载：%s", model_path)
+        logger.info(
+            "reranker 已加载：%s（device=%s, fp16=%s）",
+            model_path, _device, _device == "cuda",
+        )
     except Exception as e:  # noqa: BLE001 —— 任何加载失败都记为可降级错误
         _model = None
         _model_path = None
@@ -84,7 +129,7 @@ def _pair_scores(query: str, texts: list[str]) -> list[float] | None:
         pairs,
         normalize=True,
         max_length=_SCORE_MAX_LENGTH,
-        batch_size=_SCORE_BATCH_SIZE,
+        batch_size=_score_batch_size(),
     )
     if scores is None:
         return None
@@ -122,8 +167,9 @@ def rerank_scored(query: str, candidates: list[dict], model_path: str) -> list[d
             c["rerank_score"] = round(float(s), 4)
             out.append(c)
         logger.info(
-            "rerank 打分：%d 条，%.1fs（max_length=%d, batch=%d）",
-            len(texts), time.perf_counter() - t0, _SCORE_MAX_LENGTH, _SCORE_BATCH_SIZE,
+            "rerank 打分：%d 条，%.1fs（max_length=%d, batch=%d, device=%s）",
+            len(texts), time.perf_counter() - t0, _SCORE_MAX_LENGTH,
+            _score_batch_size(), _device_name(),
         )
         return out
     except Exception as e:  # noqa: BLE001 —— 推理失败降级为原顺序

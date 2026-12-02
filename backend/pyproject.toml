@@ -19,6 +19,18 @@ dependencies = [
 vec = ["sqlite-vec>=0.1.6"]
 # 终端 PTY：三期引入（FR-TERM，ConPTY）
 pty = ["pywinpty>=3.0"]
+# 精排（bge-reranker）：torch 请按平台单独装，见下方说明
+#   Windows + NVIDIA：pip install torch --index-url https://download.pytorch.org/whl/cu126
+#     （cu126 需驱动 ≥ 560；驱动 570+ 可换 cu128。默认源装到的是 CPU 版，会白扔显卡）
+#   macOS：pip install torch（默认源即含 MPS）
+#   纯 CPU 机器：pip install torch 也能跑，FlagEmbedding 自动回落
+ml = [
+    "torch>=2.5",
+    "FlagEmbedding>=1.4,<2",
+    "transformers>=4.40",
+    "sentence-transformers>=5",
+    "faiss-cpu>=1.9",
+]
 dev = ["pytest>=8.0", "httpx>=0.27"]
 
 [build-system]

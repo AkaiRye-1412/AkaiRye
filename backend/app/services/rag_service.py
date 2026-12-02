@@ -1286,6 +1286,10 @@ def _llm_stream(conn, messages: list[dict]):
     是正文。思考模型（deepseek-v4.1-flash / glm 等）常常先思考 30-60s 才出正文，
     期间只推正文会让界面空等（用户以为卡死），所以把思维链也带出来给前端滚动展示。
     落库只存正文，思维链不持久化。
+
+    思考默认关闭（2026-12-03 实测）：deepseek-v4.1-flash 开着思考时，一句话的问答
+    也要先吐 34k 字思维链（首字 105s）；关掉后首字 0.8s、整轮 1.3s。检索本身只要 2s，
+    「搜一次一分多钟」几乎全耗在这里。设置页可临时打开（llm.thinking=true）。
     """
     cfg = config_service.get_raw(conn, "llm")
     if not cfg.get("base_url") or not cfg.get("model"):
@@ -1293,12 +1297,21 @@ def _llm_stream(conn, messages: list[dict]):
     from openai import OpenAI
 
     client = OpenAI(base_url=cfg["base_url"], api_key=cfg.get("api_key") or "sk-empty")
-    stream = client.chat.completions.create(
+    kwargs = dict(
         model=cfg["model"],
         messages=messages,
         temperature=cfg.get("temperature", 0.7),
         stream=True,
     )
+    # 只有显式设为 true 才开思考；未配置（老库）按关闭处理，保证升级后立刻变快
+    if cfg.get("thinking") is not True:
+        try:
+            stream = client.chat.completions.create(**kwargs, extra_body={"thinking": {"type": "disabled"}})
+        except Exception as e:  # noqa: BLE001 —— 非思考模型/网关不认该字段时退回原样调用
+            logger.info("模型不接受 thinking 开关，按默认方式调用：%s", str(e)[:120])
+            stream = client.chat.completions.create(**kwargs)
+    else:
+        stream = client.chat.completions.create(**kwargs)
     for event in stream:
         if not event.choices or not event.choices[0].delta:
             continue
@@ -1540,6 +1553,7 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
 
             messages = _build_prompt(question, chunks, history)
             model_id = config_service.get_raw(conn, "llm").get("model") or "(unknown)"
+            t_llm = time.perf_counter()
             acc: list[str] = []
             try:
                 for item in _llm_stream(conn, messages):
@@ -1565,6 +1579,7 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 return
 
             content = "".join(acc)
+            t_gen = time.perf_counter()
             # 引用落库是「增强」不是「前提」：写不进去也要保住正文，最多这次没来源标签
             try:
                 conn.execute("BEGIN")
@@ -1577,6 +1592,9 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 except sqlite3.Error:
                     pass
             _finish_message(conn, message_id, session_id, content, model_id)
+            # 分段耗时：检索 / 生成 / 落库各占多少，出「怎么这么慢」时先看这行
+            logger.info("问答耗时：检索 %.1fs + 生成 %.1fs + 落库 %.1fs",
+                        elapsed_ms / 1000, t_gen - t_llm, time.perf_counter() - t_gen)
             broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True,
                                           "chunk_count": len(chunks)})
         finally:

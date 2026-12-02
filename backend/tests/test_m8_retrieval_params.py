@@ -313,5 +313,6 @@ def test_rerank_calls_model_and_truncates(monkeypatch):
     assert out[0]["rerank_score"] == pytest.approx(1.0, abs=1e-3)
     # 2026-11-29 性能修复：必须显式传 max_length/batch_size，否则回落到 512 token 默认值
     assert seen["max_length"] == reranker._SCORE_MAX_LENGTH
-    assert seen["batch_size"] == reranker._SCORE_BATCH_SIZE
+    # 批大小随设备走（有 CUDA 时更大），断言只校验「与当前设备一致」
+    assert seen["batch_size"] == reranker._score_batch_size()
 

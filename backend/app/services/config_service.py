@@ -16,7 +16,9 @@ API_KEY_MASK = "******"
 
 # 预置键及默认值（03 文档 3.1；value_json 为 JSON 对象）
 DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
-    "llm": {"provider": "", "base_url": "", "api_key": "", "model": "", "temperature": 0.7},
+    "llm": {"provider": "", "base_url": "", "api_key": "", "model": "", "temperature": 0.7,
+            # 思考型模型的思维链：开=更准但首字要等 30~100s，关=1~3s 出答案
+            "thinking": False},
     # embedding 顶层字段是「当前生效」的一套（mode 决定 provider/model/dim/api_key 的归属），
     # cloud / ollama 两个子对象各自缓存另一套的 provider/model/dim/api_key，
     # 切换运行方式时前端据此自动恢复，互不覆盖（见 _split_embedding / _merge_embedding）。

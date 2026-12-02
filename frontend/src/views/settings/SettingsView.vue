@@ -46,6 +46,7 @@ const llm = reactive({
   api_key: '',
   model: '',
   temperature: 0.7,
+  thinking: false,
 })
 const embedding = reactive({ mode: 'cloud', provider: '', api_key: '', model: '', dim: 0 })
 
@@ -378,6 +379,7 @@ function llmPayload() {
     base_url: llm.base_url.trim(),
     model: llm.model.trim(),
     temperature: Number.isFinite(temp) ? Math.min(2, Math.max(0, temp)) : 0.7,
+    thinking: llm.thinking === true,
   }
   // 空 = 不修改：把空串发给后端会被当成"清空"，这里直接不带该字段
   if (llm.api_key.trim()) p.api_key = llm.api_key.trim()
@@ -530,6 +532,7 @@ function syncFromStore() {
     api_key: '',
     model: c.llm?.model ?? '',
     temperature: c.llm?.temperature ?? 0.7,
+    thinking: c.llm?.thinking === true,
   })
   Object.assign(embedding, {
     mode: c.embedding?.mode ?? 'cloud',
@@ -1012,6 +1015,24 @@ const indexPct = computed(() => {
               />
             </label>
           </div>
+
+          <label class="field rerank-toggle">
+            <span class="field-label">深度思考</span>
+            <div class="toggle-row">
+              <button
+                class="seg-btn"
+                type="button"
+                :class="{ active: llm.thinking }"
+                @click="llm.thinking = !llm.thinking"
+              >
+                {{ llm.thinking ? '已启用' : '已关闭' }}
+              </button>
+              <span class="cfg-hint">
+                思考型模型会先推理 30~100 秒才出正文；关闭后 1~3 秒开始回答。
+                只有需要多步推断的复杂问题时再临时打开。
+              </span>
+            </div>
+          </label>
 
           <div class="cfg-actions">
             <button class="btn ghost sm" :disabled="llmTest.running" @click="testLlm">
