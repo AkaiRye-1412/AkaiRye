@@ -61,6 +61,15 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "rerank_model_path": "",     # 权重目录（如 D:/models/bge-reranker-v2-m3）
         "rerank_top_n": 30,          # 召回给 reranker 的候选条数（越大越慢，个人规模 30 够用）
         "rerank_keep": 8,            # 精排后保留进 prompt 的条数（通常 = top_k）
+        # 跨语言扩展（2026-12-02）：中文提问 → 英文术语，补英文手册的词汇缺口。
+        # 关掉后回到「只按原文 bigram 检索」，问「回零方式」就搜不到 Homing Methods。
+        "cross_lingual_expand": True,   # 是否做查询侧跨语言扩展（内置术语表）
+        "expand_llm_fallback": True,    # 术语表没命中时，是否让 LLM 兜底翻成英文检索词
+        # 目录映射（2026-12-02）：让 LLM 从手册真实章节标题里挑 1~3 个最相关的，
+        # 再取该章节的块进候选池。专治「位置触发 / 飞拍」这类手册里叫法完全不同的
+        # 行业黑话——术语表永远收不全，而手册目录是现成的功能清单。
+        "catalog_expand": True,   # 是否启用目录映射召回（多一路，多 2~4s）
+        "catalog_llm": True,      # 是否让 LLM 选章节（关掉只保留术语表，覆盖率会大跌）
     },
     "dashboard": {"follow_up_days": 7, "default_range": "month"},
     "backup": {"dir": "", "keep": 7},
@@ -220,6 +229,13 @@ def _num(value: Any, default: float) -> float:
     return n if n == n else default  # NaN 兜底
 
 
+def _flag(value: Any, default: bool) -> bool:
+    """布尔参数：缺省用默认值；字符串 "false"/"0"/"off" 也认作关（前端序列化可能写歪）。"""
+    if value is None or value == "":
+        return default
+    return str(value).strip().lower() not in ("false", "0", "off", "no")
+
+
 def retrieval_params(conn) -> dict[str, Any]:
     """检索与切分参数（含钳制）：检索线程与索引线程都从这里取，不各自读常量。
 
@@ -239,11 +255,14 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     cap = max(0, min(out["chunk_size"], out["pdf_chunk_size"]) // 2)
     out["chunk_overlap"] = min(out["chunk_overlap"], cap)
     # reranker 布尔：显式传入字符串 "false"/"0" 也算关，避免前端序列化把布尔写歪
-    out["rerank_enabled"] = bool(raw.get("rerank_enabled", False)) and str(
-        raw.get("rerank_enabled")
-    ).strip().lower() not in ("false", "0", "off", "")
+    out["rerank_enabled"] = _flag(raw.get("rerank_enabled"), False)
     # reranker 模型路径：字符串，不去数字钳制
     out["rerank_model_path"] = str(raw.get("rerank_model_path") or "").strip()
+    # 跨语言扩展开关（2026-12-02）：默认都开——关掉等于放弃「中文问英文手册」
+    out["cross_lingual_expand"] = _flag(raw.get("cross_lingual_expand"), True)
+    out["expand_llm_fallback"] = _flag(raw.get("expand_llm_fallback"), True)
+    out["catalog_expand"] = _flag(raw.get("catalog_expand"), True)
+    out["catalog_llm"] = _flag(raw.get("catalog_llm"), True)
     return out
 
 

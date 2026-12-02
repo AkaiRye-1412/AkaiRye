@@ -1,0 +1,302 @@
+"""查询侧跨语言扩展（2026-12-02）：中文提问 → 英文术语，补 FTS 的词汇缺口。
+
+背景：手册（ACSPL+ / SPiiPlus / CDHD / ZBasic）里的 ACS、高创几本都是英文 PDF，
+入库只做 bigram 分词，没有中文对照。用户用中文问「回零方式」「反馈类型」时，
+FTS 侧 `"回零" OR "零方" OR "方式"` 在英文正文里 0 命中（实测 ACS 手册前 60 条 0 条），
+整条链路只剩向量一路，答案经常落在章节概览块上。把中文概念映射成英文术语
+（homing / E_TYPE），FTS 立刻就能命中词条本体。
+
+两级来源（先便宜后昂贵）：
+1. 内置术语表 GLOSSARY：覆盖伺服/运动控制高频概念，命中即用，零延迟、零成本；
+2. LLM 兜底：术语表没命中时，用已配置的 LLM 把中文问题翻成 2-4 个英文检索词，
+   按归一化后的中文键缓存（TTL 30 分钟），同一个问题只贵一次。
+
+只做查询侧改写，不碰索引/向量，因此不需要重建索引即可生效。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+
+from app.services import branding, config_service, textutil
+
+logger = logging.getLogger(__name__)
+
+MAX_TERMS = 4        # 最多扩展出多少个英文词条
+MAX_QUERIES = 3      # 最多展开成几条 FTS 查询（每条对应 RRF 里的一路，一个词一条）
+CACHE_TTL = 1800.0   # 结果缓存时间（秒）
+CACHE_MAX = 512      # 缓存条数上限（个人单机规模足够）
+
+# 中文概念 → 英文术语/命令名。术语按「手册正文里会出现的写法」写：
+# 名词短语（encoder type）用于召回，全大写标识符（E_TYPE）用于命中词条本体。
+# 顺序无意义；同一概念的中文同义词放一组，命中任一个就整组生效。
+GLOSSARY: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # 回零 / 找原点
+    (("回零", "回原点", "找零", "归零", "原点回归", "零点回归", "原点复位", "寻零", "回零点"),
+     ("homing", "homing method", "HOMEDEF", "datum")),
+    # 反馈 / 编码器类型
+    (("反馈类型", "反馈方式", "编码器类型", "编码器反馈", "反馈信号", "反馈源"),
+     ("E_TYPE", "encoder type", "feedback type", "E2_TYPE")),
+    # 使能 / 断使能
+    (("使能", "上使能", "断使能", "下使能", "伺服使能", "电机使能"),
+     ("enable", "motor on", "MOTOR", "disable")),
+    # 抱闸 / 制动
+    (("抱闸", "刹车", "制动", "松闸", "抱闸释放", "抱闸信号"),
+     ("brake", "brake release", "OUTBRAKE", "BRK")),
+    # 限位 / 软限位
+    (("限位", "正限位", "负限位", "硬限位", "极限开关", "限位开关"),
+     ("limit switch", "hard stop", "limit", "LLIMIT")),
+    (("软限位", "软件限位"), ("soft limit", "software limit")),
+    # 增益 / 环
+    (("增益", "比例增益", "积分增益", "微分增益", "pid"),
+     ("gain", "proportional gain", "KP", "KI")),
+    (("速度环", "电流环", "位置环", "闭环"),
+     ("velocity loop", "current loop", "position loop", "closed loop")),
+    # 误差
+    (("跟随误差", "位置误差", "跟踪误差"),
+     ("following error", "position error", "PE")),
+    # 电子齿轮 / 传动比
+    (("电子齿轮", "齿轮比", "传动比", "减速比"),
+     ("electronic gear", "gear ratio", "reduction ratio")),
+    # 点动
+    (("点动", "手动运行", "手动移动", "寸动"), ("jog", "JOG")),
+    # 急停 / 报警
+    (("急停", "紧急停止"), ("emergency stop", "E_STOP", "abort")),
+    (("报警", "故障", "错误码", "故障码", "报错"),
+     ("error code", "alarm", "fault", "error")),
+    # 总线 / 通信
+    (("通信", "总线", "以太网", "工业以太网"),
+     ("EtherCAT", "communication", "PDO", "SDO")),
+    # 多轴 / 龙门 / 同步
+    (("多轴", "龙门", "双驱", "同步轴", "主从"),
+     ("gantry", "multi-axis", "master slave", "sync")),
+    # 插补
+    (("插补", "直线插补", "圆弧插补", "圆弧"),
+     ("interpolation", "linear", "arc", "ARC")),
+    # 力矩 / 电流
+    (("力矩", "扭矩", "转矩", "电流限幅", "峰值电流"),
+     ("torque", "current limit", "peak current")),
+    # 编码器分辨率 / 单位
+    (("分辨率", "脉冲当量", "编码器分辨率", "每转脉冲"),
+     ("encoder resolution", "counts", "ENCRES")),
+    (("绝对值编码器", "绝对式编码器"), ("absolute encoder", "absolute", "ABS")),
+    (("增量式编码器", "增量编码器", "增量式"),
+     ("incremental encoder", "incremental")),
+    # 探针 / 锁存
+    (("探针", "锁存", "位置捕获", "高速输入"), ("probe", "latch", "REGIST", "MARK")),
+    # 加加速度 / 加减速
+    (("加速度", "减速度", "加减速"), ("acceleration", "deceleration", "ACC", "DEC")),
+    (("加加速度", "jerk"), ("jerk",)),
+    # 状态位
+    (("状态位", "状态字", "轴状态"), ("status", "AST", "MFLAGS")),
+    # IO
+    (("数字输入", "数字输出", "开关量", "输入输出"),
+     ("digital input", "digital output", "IN", "OUT")),
+    (("模拟量", "模拟输入", "模拟输出"), ("analog input", "analog output", "AIN")),
+    # 调参 / 整定
+    (("整定", "自整定", "调参", "参数整定"), ("tuning", "autotuning", "tune")),
+    # 换相
+    (("换相", "换相角", "相位", "电角度"), ("commutation", "phase", "commutation offset")),
+    # 保存参数
+    (("保存参数", "掉电保存", "断电保存", "写入flash"),
+     ("save parameters", "flash", "NVRAM")),
+    # 单位
+    (("单位换算", "用户单位", "工程单位"), ("user unit", "unit conversion", "scale")),
+)
+
+_SYSTEM = (
+    "你是伺服/运动控制手册的检索助手，负责把用户的中文问题转成英文检索词。\n"
+    "只输出一个 JSON 数组，元素是 2-4 个英文技术词或手册参数名"
+    "（例如 [\"homing method\", \"HOMEDEF\"]、[\"encoder type\", \"E_TYPE\"]），"
+    "不要输出任何解释、不要用 Markdown 代码块。\n"
+    "要求：\n"
+    "1. 优先用英文手册正文里会出现的名词短语；\n"
+    "2. 型号、命令名、参数名保持原样（如 E_TYPE、HOMEDEF、PDO）；\n"
+    "3. 不要输出 the / command / manual / function 这类泛词；\n"
+    "4. 每个元素不超过 4 个单词；宁少勿滥，不确定就不要给。"
+)
+
+# chunk 级缓存：归一化后的中文键 → (写入时间, terms, queries, source)
+_cache: dict[str, tuple[float, list[str], list[str], str]] = {}
+_cache_lock = threading.Lock()
+
+_TERM_OK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.+#\- ]{0,39}$")
+
+
+# ---- 归一化 -------------------------------------------------------------------
+
+def normalize(question: str) -> str:
+    """检索用归一：剥品牌词与疑问/指令词，只留概念本身（「ACS 的回零方式有哪些」→「回零方式」）。
+
+    与 rag_service._focus_query 的区别：那边是给 FTS 打 bigram 的「检索串」，这里是
+    术语表的匹配键，所以要更狠地剥：品牌、疑问词、语气词、标点都不该参与匹配。
+    """
+    text = branding.strip_brand_names(question or "")
+    text = textutil.INSTRUCTION_RE.sub(" ", text)
+    text = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", text)
+    return " ".join(text.split())
+
+
+def has_cjk(text: str) -> bool:
+    return re.search(r"[\u4e00-\u9fff]", text or "") is not None
+
+
+# ---- 术语表 -------------------------------------------------------------------
+
+def glossary_terms(text: str) -> list[str]:
+    """术语表命中：返回英文词条（按概念分组展开后拍平，最多 MAX_TERMS 个）。"""
+    out: list[str] = []
+    used: set[str] = set()
+    for cn_words, en_terms in GLOSSARY:
+        if not any(w and w in text for w in cn_words):
+            continue
+        for t in en_terms:
+            if t.lower() in used:
+                continue
+            used.add(t.lower())
+            out.append(t)
+        if len(out) >= MAX_TERMS * 2:   # 概念多得离谱时收一收，别把召回摊薄
+            break
+    return out[: MAX_TERMS * 2]
+
+
+# ---- LLM 兜底 -----------------------------------------------------------------
+
+def _parse_terms(raw: str) -> list[str]:
+    """从模型返回里抠出词条列表：优先当 JSON 解析，退化为按行/逗号切。"""
+    s = (raw or "").strip()
+    s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*```$", "", s)
+    items: list[str] = []
+    try:
+        data = json.loads(s)
+        if isinstance(data, list):
+            items = [x for x in data if isinstance(x, str)]
+        elif isinstance(data, dict):
+            items = [x for x in data.get("terms") or [] if isinstance(x, str)]
+    except json.JSONDecodeError:
+        start, end = s.find("["), s.rfind("]")
+        if 0 <= start < end:
+            try:
+                data = json.loads(s[start:end + 1])
+                if isinstance(data, list):
+                    items = [x for x in data if isinstance(x, str)]
+            except json.JSONDecodeError:
+                items = []
+        if not items:
+            items = [x for x in re.split(r"[,，;；\n]+", s)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        term = " ".join(str(it).strip().strip("\"'").split())
+        if not term or not _TERM_OK_RE.match(term):
+            continue
+        key = term.lower()
+        if key in seen or key in {"the", "command", "manual", "function"}:
+            continue
+        seen.add(key)
+        out.append(term)
+        if len(out) >= MAX_TERMS:
+            break
+    return out
+
+
+def llm_terms(conn, text: str) -> list[str]:
+    """让已配置的 LLM 把中文问题翻成英文检索词；未配置/失败一律返回空（静默降级）。"""
+    cfg = config_service.get_raw(conn, "llm")
+    if not cfg.get("base_url") or not cfg.get("model"):
+        return []
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(base_url=cfg["base_url"], api_key=cfg.get("api_key") or "sk-empty", timeout=8)
+        resp = client.chat.completions.create(
+            model=cfg["model"],
+            messages=[
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": text},
+            ],
+            temperature=0.0,
+        )
+        raw = (resp.choices[0].message.content or "") if resp.choices else ""
+        return _parse_terms(raw)
+    except Exception as e:  # noqa: BLE001 —— 扩展失败绝不能阻断检索
+        logger.warning("查询扩展 LLM 失败（按无扩展继续）：%s", str(e)[:160])
+        return []
+
+
+# ---- 对外入口 -----------------------------------------------------------------
+
+def _cached(key: str) -> tuple[list[str], list[str], str] | None:
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is None:
+            return None
+        ts, terms, queries, source = hit
+        if now - ts > CACHE_TTL:
+            _cache.pop(key, None)
+            return None
+        return list(terms), list(queries), source
+
+
+def _store(key: str, terms: list[str], queries: list[str], source: str) -> None:
+    with _cache_lock:
+        if len(_cache) >= CACHE_MAX:
+            # 简单淘汰：清掉最旧的一半，个人规模不必上 LRU
+            for k in sorted(_cache, key=lambda k: _cache[k][0])[: CACHE_MAX // 2]:
+                _cache.pop(k, None)
+        _cache[key] = (time.monotonic(), list(terms), list(queries), source)
+
+
+def clear_cache() -> None:
+    """清空扩展缓存（改术语表/换模型后由调用方触发，测试也用它）。"""
+    with _cache_lock:
+        _cache.clear()
+
+
+def expand(conn, question: str, *, allow_llm: bool = True) -> dict:
+    """把中文问题扩展成英文检索查询。
+
+    返回 {terms, queries, vec_text, source, glossary_hit}：
+    - terms：英文词条列表（给日志/调试看）；
+    - queries：可直接交给 textutil.phrase_expr 的查询串（每条对应 FTS 的一路召回）；
+    - vec_text：拼成一句给 embedding 的英文检索串；
+    - source："glossary" / "llm" / ""（没扩展）；
+    - glossary_hit：是否被内置术语表认出来了。调用方据此决定还要不要走目录映射
+      （术语表已覆盖的概念，词元对齐已经成立，再花 2~4s 选章节性价比不高）。
+
+    纯英文问题、或扩展关闭时返回空结构（retrieve 侧据此跳过额外两路召回）。
+    """
+    empty = {"terms": [], "queries": [], "vec_text": "", "source": "", "glossary_hit": False}
+    text = normalize(question)
+    if not text or not has_cjk(text):
+        return empty
+
+    hit = _cached(text)
+    if hit is None:
+        glossary = glossary_terms(text)
+        terms = glossary
+        source = "glossary" if terms else ""
+        if not terms and allow_llm:
+            terms = llm_terms(conn, text)
+            source = "llm" if terms else ""
+        # 一个词一条 FTS 查询，而不是把若干词拼成一句 OR：
+        # 拼成一句时 bm25 偏爱「命中词种最多」的块，`homing homing method HOMEDEF datum`
+        # 会把 Homing Methods 表压到一堆变量清单后面（实测 10861 直接掉出前 20）；
+        # 一个词一路则各自保留自己的排名，RRF 再合，词条本体才顶得上来。
+        queries = terms[:MAX_QUERIES]
+        _store(text, terms, queries, source)
+        glossary_hit = bool(glossary)
+    else:
+        terms, queries, source = hit
+        glossary_hit = source == "glossary"
+
+    if not queries:
+        return {**empty, "glossary_hit": glossary_hit}
+    return {"terms": terms, "queries": queries, "vec_text": " ".join(terms),
+            "source": source, "glossary_hit": glossary_hit}

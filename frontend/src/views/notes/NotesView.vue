@@ -22,6 +22,7 @@ import { useShortcutsStore } from '@/stores/shortcuts'
 import { useUiStore } from '@/stores/ui'
 import { renderMarkdown } from '@/rag/md'
 import { copyText } from '@/utils/clipboard'
+import { imageFilesFrom, uploadImages } from '@/utils/image'
 import { matchesCombo } from '@/utils/shortcuts'
 import Icon from '@/components/Icon.vue'
 
@@ -414,6 +415,59 @@ function scheduleSaveNow() {
   void doSave(false)
 }
 
+/* ---------------- 图片：粘贴 / 拖入 ---------------- */
+
+const uploadingImage = ref(false)
+
+/** 上传后替换 [start, end) 区间（有选中文字时图片顶掉选中内容），并把光标停在图后。 */
+async function insertImages(files: File[], start: number, end: number) {
+  uploadingImage.value = true
+  try {
+    const mds = await uploadImages(files)
+    const text = mds.join('\n\n')
+    const head = content.value.slice(0, start)
+    const tail = content.value.slice(end)
+    // 图片夹在段落中间会被挤成一行，前后补换行让它单独成段
+    const lead = head && !head.endsWith('\n') ? '\n' : ''
+    const post = tail && !tail.startsWith('\n') ? '\n' : ''
+    content.value = head + lead + text + post + tail
+    onEdit()
+
+    await nextTick()
+    const caret = (head + lead + text).length
+    const el = editorEl.value
+    if (el) {
+      el.focus()
+      el.setSelectionRange(caret, caret)
+    }
+    ui.toast('success', files.length > 1 ? `已插入 ${files.length} 张图片` : '图片已插入')
+  } catch (e) {
+    ui.toast('error', `图片插入失败：${(e as Error).message}`)
+  } finally {
+    uploadingImage.value = false
+  }
+}
+
+function onPaste(ev: ClipboardEvent) {
+  const files = imageFilesFrom(ev.clipboardData)
+  if (!files.length) return // 普通文本：交回浏览器默认行为
+  ev.preventDefault()
+  const el = editorEl.value
+  const start = el?.selectionStart ?? content.value.length
+  const end = el?.selectionEnd ?? start
+  void insertImages(files, start, end)
+}
+
+function onDrop(ev: DragEvent) {
+  if (rightMode.value !== 'edit') return
+  const files = imageFilesFrom(ev.dataTransfer)
+  if (!files.length) return
+  ev.preventDefault()
+  const el = editorEl.value
+  const start = el?.selectionStart ?? content.value.length
+  void insertImages(files, start, start)
+}
+
 /* ---------------- 头部字段 ---------------- */
 /** 后台自动保存进行中时等它落定，避免头部改写被静默放弃（最多等 1.6s）。 */
 async function waitForIdle() {
@@ -503,7 +557,7 @@ async function confirmDelete() {
 /* ---------------- 编辑动作 ---------------- */
 function insertToday() {
   const tpl = `## ${todayStr()} 新问题标题\n**现象**：\n\n**排查**：\n\n**处理**：\n\n**结果**：\n\n**待跟进**：\n`
-  // 追加到笔记末尾：新小节写在最下方，不打乱已有「配置→现象→排查」的叙述顺序
+  // 追加到笔记末尾：新小节写在最下方，不打乱已有「现象→配置→排查」的叙述顺序
   const body = content.value.replace(/\s+$/, '')
   const next = body ? `${body}\n\n${tpl}` : tpl
   content.value = next
@@ -1059,7 +1113,12 @@ onUnmounted(() => {
           </div>
           <div class="editor-meta">{{ wordCount }}</div>
         </div>
-        <div class="editor-area" :class="rightMode === 'edit' ? 'mode-edit' : 'mode-preview'">
+        <div
+          class="editor-area"
+          :class="rightMode === 'edit' ? 'mode-edit' : 'mode-preview'"
+          @dragover.prevent
+          @drop="onDrop"
+        >
           <div
             v-if="rightMode === 'preview'"
             class="editor-preview md"
@@ -1072,9 +1131,11 @@ onUnmounted(() => {
             v-model="content"
             class="editor-input"
             spellcheck="false"
-            placeholder="直接编辑这份 .md，Ctrl+S 立即保存…"
+            placeholder="直接编辑这份 .md，Ctrl+S 立即保存（可直接粘贴/拖入图片）…"
             @input="onEdit"
+            @paste="onPaste"
           />
+          <div v-if="uploadingImage" class="editor-busy">图片上传中…</div>
         </div>
         <footer class="editor-foot">
           <span class="editor-path" :title="selectedPath" @click="copyPath">
@@ -1500,7 +1561,20 @@ onUnmounted(() => {
 .editor-tools { display: flex; gap: 4px; }
 .editor-meta { margin-left: auto; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* 右栏内容区：单栏，靠 toolbar 上的「预览 / 编辑」切换，不再在栏内再分左右 */
-.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; }
+.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; position: relative; }
+/* 图片上传中的轻提示：不挡住可编辑区，只说明"没卡住" */
+.editor-busy {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  padding: 3px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--muted);
+  font-size: 11.5px;
+  pointer-events: none;
+}
 .editor-mode { font-size: 10.5px; color: var(--muted); letter-spacing: 0.2px; }
 .pane-switch {
   flex: none;

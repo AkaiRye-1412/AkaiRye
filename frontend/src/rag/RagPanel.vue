@@ -10,7 +10,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
-import type { RagCitation } from '@/api'
+import { ragApi, type RagCitation, type RagMessage } from '@/api'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
@@ -288,8 +288,28 @@ async function onCopyCode(e: MouseEvent) {
   }, 1600)
 }
 
-/** 来源只展示文档名（用户口径：能看出出自哪篇即可）；章节与片段放 tooltip。 */
-function docName(ct: RagCitation): string {
+/**
+ * 回答打标（检索诊断）：写入 rag_retrieval_log，用于事后复盘「哪些问题没检索好」。
+ * 依据只能来自真实提问——随机抽块评估覆盖率是猜，用户点了「没用」的才是真需求。
+ * 再点一次同一个按钮 = 取消评价。
+ */
+const fbBusy = ref<number | null>(null)
+async function voteAnswer(m: RagMessage, value: 'up' | 'down') {
+  const prev = m.feedback ?? null
+  const next = prev === value ? null : value
+  m.feedback = next // 先乐观更新，失败回滚
+  fbBusy.value = m.id
+  try {
+    await ragApi.feedback(m.id, next)
+  } catch (e) {
+    m.feedback = prev
+    ui.toast('error', `评价失败：${(e as Error).message}`)
+  } finally {
+    fbBusy.value = null
+  }
+}
+
+/** 来源只展示文档名（用户口径：能看出出自哪篇即可）；章节与片段放 tooltip。 */function docName(ct: RagCitation): string {
   if (ct.note_path) return ct.note_path.split('/').pop() || ct.source_name
   return ct.source_name
 }
@@ -461,6 +481,27 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
                 >
               </span>
             </div>
+          </div>
+          <div class="vote-row">
+            <button
+              class="vote-btn"
+              :class="{ on: m.feedback === 'up' }"
+              :disabled="fbBusy === m.id"
+              title="这个回答有帮助"
+              @click="voteAnswer(m, 'up')"
+            >
+              有用
+            </button>
+            <button
+              class="vote-btn"
+              :class="{ on: m.feedback === 'down' }"
+              :disabled="fbBusy === m.id"
+              title="回答不对或没检索到，会用来改进检索"
+              @click="voteAnswer(m, 'down')"
+            >
+              没用
+            </button>
+            <span v-if="m.feedback === 'down'" class="vote-note">已记录，用于改进检索</span>
           </div>
         </div>
       </template>
@@ -822,6 +863,24 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 .cit.link:hover { border-color: var(--blue-line); background: var(--blue-soft); color: var(--blue-ink); }
 .cit-name { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cit-stale { font-size: 10px; color: var(--amber-ink); }
+
+/* 回答打标：诊断用，视觉上压到最轻（11px、灰字、白底），不抢正文与来源的权重 */
+.vote-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.vote-btn {
+  padding: 2px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.vote-btn:hover:not(:disabled) { border-color: var(--blue-line); color: var(--blue-ink); }
+.vote-btn.on { border-color: var(--blue-line); background: var(--blue-soft); color: var(--blue-ink); }
+.vote-btn:disabled { cursor: default; opacity: 0.6; }
+.vote-note { font-size: 10.5px; color: var(--muted); }
+
 .err { color: var(--red); font-size: 12px; }
 
 /* ---- 输入区 ---- */

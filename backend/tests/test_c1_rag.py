@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.services import indexer, rag_service
+from app.services import indexer, query_expand, rag_service
 from app.ws.events import broker
 
 
@@ -552,6 +552,73 @@ def test_toc_only_chunk_detection():
     # 只是正文里偶尔出现点引导，不当目录块
     body = "Syntax\nMASTER axis=1\n ........ 5\nMASTER defines master-slave motion between axes.\nDone."
     assert not rag_service.is_toc_only({"content": body})
+
+
+def test_toc_only_bare_heading_chunk():
+    """纯标题块（正文就是标题本身）也算目录块：信息量为零，却会占掉进 prompt 的名额。
+
+    2026-12-02 实测：`2.2 Predefined Homing Methods` 只有 29 字，标题与正文一模一样，
+    `_TOC_ONLY_RE` 只认「编号 + 单个标识符」，带空格的章节标题从它眼皮下溜走。
+    """
+    assert rag_service.is_toc_only(
+        {"content": "2.2 Predefined Homing Methods", "title_path": "2.2 Predefined Homing Methods"}
+    )
+    # 标题下面有实质正文 → 不是目录块
+    assert not rag_service.is_toc_only({
+        "content": "2.2 Predefined Homing Methods\nHoming method 1 moves left until the switch.",
+        "title_path": "2.2 Predefined Homing Methods",
+    })
+
+
+def test_cross_lingual_expand_recalls_english_manual(client):
+    """中文提问要能捞到英文手册里的词条（2026-12-02 用户反馈的核心场景）。
+
+    「回零方式」的 bigram 在英文正文里 0 命中，靠 query_expand 把概念翻成 homing
+    再走一路关键词召回；关掉开关则应当拿不到这块（证明命中的是扩展，不是巧合）。
+    """
+    from app.db.database import connect
+
+    c, _, _ = client
+    conn = connect()
+    try:
+        now = "2026-12-02T00:00:00+00:00"
+        cur = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at, brand)"
+            " VALUES ('ACSPL', 'C:/tmp/acsapl.pdf', 1, 1, 'ready', 100, 80, ?, 'ACS')", (now,),
+        )
+        mid = cur.lastrowid
+        rows = [
+            ("2.2 Predefined Homing Methods",
+             "Table 4-2. Homing Methods\n1 Homing Method 1: Homing on the negative limit switch\n"
+             "2 Homing Method 2: Homing on the positive limit switch and index pulse", 31),
+            ("2.3 Gain Tuning", "The position loop gain KP is tuned by the autotuning routine.", 40),
+        ]
+        for seq, (title, body, page) in enumerate(rows):
+            cur = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (mid, seq, title, page, body, f"h{seq}", now),
+            )
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"{title}\n{body}", cur.lastrowid))
+        conn.commit()
+
+        kw = {"top_k": 8, "min_similarity": 0,
+              "rerank": {"enabled": False, "model_path": "", "top_n": 30, "keep": 5}}
+        hit = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
+        contents = [ch["content"] for ch in hit["chunks"]]
+        assert any("Homing Method" in x for x in contents), "中文「回零方式」应命中英文 Homing Methods"
+
+        # 关掉跨语言扩展 → 中文 bigram 在英文正文命中不了，这块进不来
+        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": False}})
+        query_expand.clear_cache()
+        off = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
+        assert not any("Homing Method" in (ch["content"] or "") for ch in off["chunks"])
+        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": True}})
+    finally:
+        conn.close()
+        query_expand.clear_cache()
 
 
 def test_command_channel_prefers_entry_over_toc(client):

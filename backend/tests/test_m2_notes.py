@@ -67,7 +67,8 @@ def test_create_note_template_and_conflict(client):
     text = (notes_dir / "华瑞包装-涂布机伺服报警E-07.md").read_text(encoding="utf-8")
     assert text.startswith("---\nname: 华瑞包装\nproject: 涂布机伺服报警E-07\nstatus: 进行中\n")
     # 正文与 vault 既有售后卡片同构：`# 标题` + 引用行 + `## 小节`（不能用 **粗体** + --- 的扁平写法）
-    assert "# 涂布机伺服报警E-07\n\n> 售后支持卡片 |\n## 配置\n" in text
+    # 小节顺序：配置 → 现象 → 排查步骤（2026-12-01 按用户要求互换「配置」「现象」）
+    assert "# 涂布机伺服报警E-07\n\n> 售后支持卡片 |\n## 配置\n\n## 现象\n\n## 排查步骤\n" in text
     for label in ("现象", "配置", "排查步骤", "注意：", "后续："):
         assert f"\n## {label}\n" in text
     assert "---\n\n..." not in text

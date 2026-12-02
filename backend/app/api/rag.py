@@ -113,3 +113,26 @@ def get_citations(message_id: int, conn: Connection = Depends(get_db)) -> list[d
     if rag_service.get_message(conn, message_id) is None:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "消息不存在"})
     return rag_service.citations_of_message(conn, message_id)
+
+
+class FeedbackBody(BaseModel):
+    feedback: str | None = None  # up / down / null（null = 取消评价）
+
+
+@router.post("/messages/{message_id}/feedback")
+def feedback_message(message_id: int, body: FeedbackBody, conn: Connection = Depends(get_db)) -> dict:
+    """给一条回答打标（👍/👎），写入检索日志供诊断。
+
+    只落诊断表，不改消息内容；老消息（升级前没有检索日志）返回 logged:false 但仍是 200，
+    前端不必因为「没赶上记日志」而报错。
+    """
+    try:
+        result = rag_service.set_feedback(conn, message_id, body.feedback)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "bad_request", "message": "feedback 只能是 up / down / null"},
+        ) from None
+    if result is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "消息不存在"})
+    return result

@@ -164,6 +164,29 @@ export interface DraftItem {
   content?: string
 }
 
+/** 附件（图片）：内容寻址存储，md 里写 attachment://<name> */
+export interface AttachmentItem {
+  name: string
+  /** 同源直出地址（预览/调试用；正文里请用 md 字段） */
+  url: string
+  /** 可直接插进正文的 markdown：![原名](attachment://xxx.png) */
+  md: string
+  mime: string
+  size: number
+  /** 同内容已存在（没重新写盘）：用于「这张图之前贴过」的轻提示 */
+  deduped: boolean
+}
+
+export const attachmentsApi = {
+  upload: (blob: Blob, filename = 'image.png') => {
+    const fd = new FormData()
+    fd.append('file', blob, filename)
+    return http.upload<AttachmentItem>('/api/attachments', fd)
+  },
+  /** 附件地址（内容寻址 → 可长期缓存）；name 由后端返回，勿自行拼接 */
+  url: (name: string) => `/api/attachments/${encodeURIComponent(name)}`,
+}
+
 export const draftsApi = {
   list: () => http.get<DraftItem[]>('/api/drafts'),
   read: (path: string) => http.get<DraftItem>(`/api/drafts/content?path=${encodeURIComponent(path)}`),
@@ -201,6 +224,8 @@ export interface RagMessage {
   model_id: string | null
   created_at: string
   citations?: RagCitation[]
+  /** 检索诊断：用户对这条回答的评价（null / 未评价时不返回） */
+  feedback?: 'up' | 'down' | null
 }
 
 export interface RagSession {
@@ -226,6 +251,12 @@ export const ragApi = {
     http.post<{ message_id: number; title?: string | null }>('/api/rag/ask', body),
   message: (id: number) => http.get<RagMessage>(`/api/rag/messages/${id}`),
   citations: (id: number) => http.get<RagCitation[]>(`/api/rag/citations/${id}`),
+  /** 回答打标（检索诊断用）：feedback = 'up' | 'down' | null（null 取消）。 */
+  feedback: (id: number, feedback: 'up' | 'down' | null) =>
+    http.post<{ message_id: number; feedback: string | null; logged: boolean }>(
+      `/api/rag/messages/${id}/feedback`,
+      { feedback },
+    ),
 }
 
 export interface TranslateSense {

@@ -13,7 +13,9 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { renderMarkdown } from '@/rag/md'
 import { useShortcutsStore } from '@/stores/shortcuts'
+import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
+import { imageFilesFrom, uploadImages } from '@/utils/image'
 import { matchesCombo } from '@/utils/shortcuts'
 
 const props = defineProps<{
@@ -27,6 +29,7 @@ const emit = defineEmits<{
 }>()
 
 const shortcuts = useShortcutsStore()
+const ui = useUiStore()
 
 interface Block {
   id: number
@@ -367,6 +370,99 @@ function onWrapClick(ev: MouseEvent) {
   void enterEdit(last, blocks.value[last].text.length)
 }
 
+/* ---------------- 图片：粘贴 / 拖入 ---------------- */
+
+const uploading = ref(false)
+const dragOver = ref(false)
+/** dragenter/dragleave 会在子元素间反复触发，用计数避免提示闪个不停 */
+let dragDepth = 0
+
+/** 在块内 pos 处插入文本，返回插入后光标应在的位置 */
+function insertText(block: Block, pos: number, text: string): number {
+  const before = block.text.slice(0, pos)
+  const after = block.text.slice(pos)
+  // 图片紧贴文字会被挤在同一行，补个换行让它单独成段
+  const lead = before && !before.endsWith('\n') ? '\n' : ''
+  const tail = after && !after.startsWith('\n') ? '\n' : ''
+  block.text = before + lead + text + tail + after
+  emitValue()
+  return before.length + lead.length + text.length
+}
+
+/** 上传后把 md 塞进目标块；blockId=null 表示拖到纸面空白处（接在末尾） */
+async function attachImages(blockId: number | null, files: File[], pos: number) {
+  uploading.value = true
+  try {
+    const mds = await uploadImages(files)
+    const text = mds.join('\n\n')
+    let block = blockId === null ? null : (blocks.value.find((b) => b.id === blockId) ?? null)
+    let caret = pos
+    if (!block) {
+      const last = blocks.value[blocks.value.length - 1]
+      if (last && !last.text.trim()) {
+        block = last
+      } else {
+        block = { id: ++seq, text: '' }
+        blocks.value.push(block)
+      }
+      caret = 0
+    }
+    caret = insertText(block, caret, text)
+
+    await nextTick()
+    const ta = wrapEl.value?.querySelector<HTMLTextAreaElement>('textarea.blk-input')
+    if (ta && editingId.value === block.id) {
+      ta.value = block.text
+      ta.focus()
+      ta.setSelectionRange(caret, caret)
+      autosize(ta)
+    }
+    ui.toast('success', files.length > 1 ? `已插入 ${files.length} 张图片` : '图片已插入')
+  } catch (e) {
+    ui.toast('error', `图片插入失败：${(e as Error).message}`)
+  } finally {
+    uploading.value = false
+  }
+}
+
+function onPaste(ev: ClipboardEvent, i: number) {
+  const files = imageFilesFrom(ev.clipboardData)
+  if (!files.length) return // 普通文本：交回浏览器默认行为
+  ev.preventDefault()
+  const ta = ev.target as HTMLTextAreaElement
+  const block = blocks.value[i]
+  const start = ta.selectionStart
+  const end = ta.selectionEnd
+  if (end > start) block.text = block.text.slice(0, start) + block.text.slice(end)
+  void attachImages(block.id, files, start)
+}
+
+function onDragEnter(ev: DragEvent) {
+  if (!ev.dataTransfer?.types.includes('Files')) return
+  dragDepth += 1
+  dragOver.value = true
+}
+
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragOver.value = false
+}
+
+function onDrop(ev: DragEvent) {
+  dragDepth = 0
+  dragOver.value = false
+  const files = imageFilesFrom(ev.dataTransfer)
+  if (!files.length) return
+  ev.preventDefault()
+  const editing = blocks.value.find((b) => b.id === editingId.value)
+  if (editing) {
+    const ta = wrapEl.value?.querySelector<HTMLTextAreaElement>('textarea.blk-input')
+    void attachImages(editing.id, files, ta?.selectionStart ?? editing.text.length)
+  } else {
+    void attachImages(null, files, 0)
+  }
+}
+
 /** 供父组件调用：聚焦纸面（面板展开、换纸、切草稿之后） */
 function focus() {
   if (!blocks.value.length) parse('')
@@ -384,7 +480,16 @@ defineExpose({ focus })
 </script>
 
 <template>
-  <div ref="wrapEl" class="live-md" @click="onWrapClick">
+  <div
+    ref="wrapEl"
+    class="live-md"
+    :class="{ 'drag-in': dragOver }"
+    @click="onWrapClick"
+    @dragenter.prevent="onDragEnter"
+    @dragover.prevent
+    @dragleave="onDragLeave"
+    @drop.prevent="onDrop"
+  >
     <div v-for="(b, i) in blocks" :key="b.id" class="blk">
       <textarea
         v-if="editingId === b.id"
@@ -395,6 +500,7 @@ defineExpose({ focus })
         :value="b.text"
         @input="onInput($event, i)"
         @keydown="onKeydown($event, i)"
+        @paste="onPaste($event, i)"
         @blur="onBlur"
       />
       <div
@@ -411,6 +517,9 @@ defineExpose({ focus })
         <span v-if="isEmpty" class="blk-hint">{{ placeholder }}</span>
       </div>
     </div>
+
+    <div v-if="dragOver" class="lm-drop">松开即插入图片</div>
+    <div v-if="uploading" class="lm-busy">图片上传中…</div>
   </div>
 </template>
 
@@ -420,6 +529,7 @@ defineExpose({ focus })
   min-height: 0;
   overflow: auto;
   width: 100%;
+  position: relative;
   border: 1px solid rgba(231, 229, 221, 0.9);
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.86);
@@ -433,6 +543,36 @@ defineExpose({ focus })
 .live-md:focus-within {
   border-color: var(--blue-line);
   box-shadow: 0 0 0 3px rgba(42, 120, 214, 0.09);
+}
+/* 拖图片进来时整张纸描边，避免"松手没反应"的错觉 */
+.live-md.drag-in {
+  border-color: var(--blue);
+  border-style: dashed;
+  background: rgba(240, 246, 253, 0.9);
+}
+
+/* ---- 图片粘贴/拖入的临时提示 ---- */
+.lm-drop,
+.lm-busy {
+  position: sticky;
+  bottom: 0;
+  left: 0;
+  margin: 8px auto 0;
+  width: fit-content;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  pointer-events: none;
+}
+.lm-drop {
+  background: var(--blue-soft, #eaf2fd);
+  color: var(--blue-ink, #1d5fa8);
+  border: 1px dashed var(--blue-line);
+}
+.lm-busy {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--muted);
+  border: 1px solid var(--line-soft);
 }
 
 .blk + .blk {

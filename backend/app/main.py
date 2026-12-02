@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 
 from app.api import (
+    attachments,
     backups,
     cleanup,
     config,
@@ -190,6 +191,7 @@ def create_app() -> FastAPI:
     app.include_router(dashboard.router)
     app.include_router(projects.router)
     app.include_router(notes.router)
+    app.include_router(attachments.router)  # /api/attachments（笔记/草稿图片）
     app.include_router(ollama.router)
     app.include_router(memos.router)
     app.include_router(drafts.router)

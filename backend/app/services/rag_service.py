@@ -1,8 +1,10 @@
 """RAG 问答服务（C1 · FR-RAG-16~22）：混合检索 + RRF 融合 + 流式生成 + 引用落库。
 
 依据：
-- 02 文档管线 (3)：FTS5 关键词 + sqlite-vec 向量双路 → RRF 融合 → scope 过滤（SQL）→
-  LLM 生成带来源角标；无命中明确"未找到"禁止编造（FR-RAG-20）；
+- 02 文档管线 (3)：FTS5 关键词 + sqlite-vec 向量双路 → RRF 融合 → scope 过滤 → LLM 生成
+  带来源角标；无命中明确"未找到"禁止编造（FR-RAG-20）；
+- 中文提问 / 英文手册（2026-12-02）：召回前经 query_expand 把中文概念扩成英文术语，
+  各占一路关键词召回 + 一次向量召回，解决「回零方式」搜不到 Homing Methods 的词汇缺口；
 - 04 文档 Q-14：POST /api/rag/ask 立即返回 message_id，token 流经 WS rag.stream 推送；
   done=true 后前端 REST 补拉完整回答与引用；
 - 04 文档 3.10 业务约束：同会话不允许并发提问（409 state_conflict）；
@@ -20,7 +22,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from app.services import branding, config_service, indexer, reranker, textutil
+from app.services import branding, catalog, config_service, indexer, query_expand, reranker, textutil
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,14 @@ FTS_FETCH = 50      # 每路候选过取量（先过取再过滤 scope，避免 
 VEC_FETCH = 50
 CMD_FETCH = 12      # 命令名精确匹配路：每个命令名最多补多少条候选
 CMD_WEIGHT = 1.8    # 命令路在 RRF 里的权重：词条命中要比 bigram 沾边更值钱
+# 目录映射路（LLM 从手册目录里挑章节）：按功能语义定位，对「位置触发 / 飞拍」这类
+# 没有稳定中英对照的黑话最有效。权重略低于命令路——它是推测，选错会引噪声，
+# 所以只求把目标章节送进候选池，最终去留交给精排。
+CATALOG_WEIGHT = 1.2
+# 目录映射命中的块前置条数上限：LLM 已按语义挑过章节，这些块不该被「一本文档最多 3 条」
+# 的配额挤掉（实测「位置触发」选中了 PEG 两节，却被同文档的无关变量块占了名额）。
+# 只前置这么多，是因为 LLM 也可能选错，留下的交给精排裁决。
+CATALOG_PRIORITY = 4
 DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
 
 # 跨产品覆盖（多手册问答）：同一功能在不同产品手册里名称/写法不同（ACSPL 的 JOG、
@@ -37,6 +47,10 @@ DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
 # 其它产品永远进不了 prompt。这几项控制"每本文档保底 1 条、单本最多几条"。
 DOC_CAP = 3         # 单本文档最多进 prompt 的片段数
 DOC_REL_FLOOR = 0.45  # 保底门槛：该手册最佳块的分数 ≥ 全局最佳 × 此比例才保底
+# 同一本文档内部的补位放宽（跨语言检索的绝对分整体偏低，见 _select_with_coverage 注释）：
+# 有像样命中时，最佳文档内部的门槛降到 rel_floor × 0.5（0.225），其它文档不变。
+_SAME_DOC_MIN = 0.3
+_SAME_DOC_RELAX = 0.5
 CONCEPT_TAIL = r"\s*(?:command|commands|method|methods|function|functions|variable|variables|指令|命令|变量|函数)"
 
 # 同会话并发防护（04 文档 3.10）：单进程单用户，set 足够
@@ -198,10 +212,12 @@ def backfill_default_titles(conn) -> int:
 
 
 def session_messages(conn, session_id: int) -> list[dict]:
-    """会话消息（含每条 assistant 消息的 citations 数组，供回放）。"""
+    """会话消息（含每条 assistant 消息的 citations 数组与用户评价，供回放）。"""
     msgs = conn.execute(
-        "SELECT id, session_id, role, content, scope_json, context_json, model_id, created_at"
-        " FROM rag_message WHERE session_id=? ORDER BY id",
+        "SELECT m.id, m.session_id, m.role, m.content, m.scope_json, m.context_json, m.model_id,"
+        " m.created_at, l.feedback"
+        " FROM rag_message m LEFT JOIN rag_retrieval_log l ON l.message_id = m.id"
+        " WHERE m.session_id=? ORDER BY m.id",
         (session_id,),
     ).fetchall()
     result = []
@@ -297,6 +313,11 @@ def _scope_predicate(conn, scope: dict) -> object:
     return pred
 
 
+def _scope_is_all(scope: dict) -> bool:
+    """范围是否「全库」。非全库时召回要过取——scope 过滤发生在召回之后。"""
+    return (scope.get("mode") or "all") == "all"
+
+
 def _enrich(conn, rows: list[dict]) -> list[dict]:
     """附展示字段：笔记取 customer/project/品牌标签，手册取名称/品牌（引用与提示词都要用）。"""
     paths = {r["note_path"] for r in rows if r["note_path"]}
@@ -361,6 +382,14 @@ def is_toc_only(chunk: dict) -> bool:
         return False
     if len(text) <= 80 and len(lines) <= 2 and all(_TOC_ONLY_RE.match(ln) for ln in lines):
         return True
+    # 3. 纯标题块：整块正文就是标题末段本身（PDF 解析把章节标题单独切了一块出来）。
+    # 例：`2.2 Predefined Homing Methods` 只有 29 字、标题与正文一模一样，信息量为零，
+    # 却会挤占进 prompt 的名额（实测「回零方式」时它进了最终 5 条，模型拿到手无内容可讲）；
+    # 上面那条 _TOC_ONLY_RE 只认「编号 + 单个标识符」，带空格的章节标题从它眼皮下溜走了。
+    last = (chunk.get("title_path") or "").split("/")[-1].strip()
+    if last and len(text) <= 120:
+        if " ".join(text.split()).lower() == " ".join(last.split()).lower():
+            return True
     if len(lines) < 3:
         return False
     leaders = sum(1 for ln in lines if _DOT_LEADER_RE.search(ln))
@@ -374,6 +403,19 @@ def _doc_key(chunk: dict) -> tuple:
     if chunk.get("manual_id"):
         return ("manual", chunk["manual_id"])
     return ("note", chunk.get("note_path") or "")
+
+
+def _per_doc_quota(pool: list[dict], limit: int, base: int = 6) -> int:
+    """送精排时单本文档的配额：至少 base，且不小于「公平份额」limit/文档数。
+
+    固定 6 条在「范围收窄到一本手册」时会误伤：候选几乎全来自同一本，配额 6 会把
+    剩下的名额让给范围外的其它手册，本手册相邻的词条反而进不了精排（实测品牌=ACS
+    问「反馈类型」，E2_TYPE 那两节只送进去 1 块，正确答案在精排前就被名额分配挤掉了）。
+    """
+    docs = {_doc_key(c) for c in pool}
+    if not docs:
+        return base
+    return max(base, -(-limit // len(docs)))
 
 
 def _concept_entry(chunk: dict, terms: list[str]) -> bool:
@@ -445,12 +487,8 @@ def _is_entry_name(conn, word: str) -> bool:
 # 省略式追问：整句只有「详细介绍一下 / 继续说 / 展开下」这类指令词（可能带品牌词），
 # 没有给出主题。这类句子拿去检索全是噪声（「详细」「介绍」的 bigram 会命中一堆无关笔记），
 # 必须从上一轮提问继承主题——实测「jog」→「详细介绍下acs的」原地退化成讲 ACS 架构。
-_INSTRUCTION_RE = re.compile(
-    r"详细介绍|详细|介绍|说明|解释|讲解|讲|说说|说|写|给出|给|帮|我|一下|下|再|继续|展开|"
-    r"具体|补充|完整|系统|全部|都|还|有|和|与|及|这|那|它|其|关于|方面|内容|资料|"
-    r"怎么|怎样|如何|什么|哪些|用法|语法|参数|取值|范围|写法|示例|例子|区别|聊聊|看|"
-    r"的|了|呢|吗|吧|啊|呀|请"
-)
+# 词表本身挪到 textutil（query_expand 做术语表归一化要用同一份），这里只是别名。
+_INSTRUCTION_RE = textutil.INSTRUCTION_RE
 
 
 def _is_topicless(question: str) -> bool:
@@ -532,6 +570,25 @@ def _focus_query(question: str, conn=None) -> str:
     return " ".join(terms)
 
 
+def _rerank_query(question: str, focus: str, qualifier: str = "") -> str:
+    """精排用的查询：命令名问题用 focus，其余用「剥掉疑问词的原句」（保留品牌词）。
+
+    为什么要区别对待（2026-12-02 实测，bge-reranker-v2-m3 中文问英文手册）：
+    - 纯中文问题如果只拿剥了品牌的焦点去精排（「的反馈类型有哪些」），正确块 0.71、
+      紧邻的干扰块 0.12，区分度差；换成「ACS 反馈类型」→ 0.98 / 0.90，好得不是一点；
+    - 「ACS 的 回零方式」→ 0.97 / 0.92，而「中的回零方式」只有 0.50 / 0.63。
+      品牌词在英文手册里到处是（页眉 "ACSPL+ Version 4.10"），cross-encoder 靠它判断
+      「这段到底是不是这本手册的内容」，剥掉反而丢了一个强信号。
+    - 有命令名的长问句仍是 focus 更准（「jog 指令是怎么用的，不同产品手册分别怎么写」
+      整句精排只有 0.08，见 _focus_query）。
+    """
+    if textutil.command_terms(question) or textutil.ascii_terms(question):
+        return f"{focus} {qualifier}".strip() if qualifier else focus
+    text = textutil.INSTRUCTION_RE.sub(" ", question or "")
+    text = " ".join(text.split())
+    return text or focus
+
+
 def _diversify(ranked: list[dict], limit: int, per_doc: int = 6) -> list[dict]:
     """入池配比：送入 reranker 的候选里，单本文档最多 per_doc 条。
 
@@ -545,7 +602,10 @@ def _diversify(ranked: list[dict], limit: int, per_doc: int = 6) -> list[dict]:
     used: dict[tuple, int] = {}
     for c in ranked:
         key = _doc_key(c)
-        if used.get(key, 0) >= per_doc:
+        # 目录命中的块不受单文档配额限制：它们本来就是「LLM 指向同一本手册的某一节」，
+        # 按文档分摊时会被整段砍掉（实测全库范围问「位置触发」，m4 只分到 2 条，
+        # 选中的 PEG 三节一条都没进候选池）。
+        if used.get(key, 0) >= per_doc and not c.get("catalog_hit"):
             continue
         out.append(c)
         used[key] = used.get(key, 0) + 1
@@ -560,6 +620,37 @@ def _diversify(ranked: list[dict], limit: int, per_doc: int = 6) -> list[dict]:
         if len(out) >= limit:
             break
     return out
+
+
+def _catalog_first(ranked: list[dict], per_section: int = 2,
+                   limit: int = CATALOG_PRIORITY) -> list[dict]:
+    """把目录映射命中的块前置，**每个选中章节先取代表块**（保持相对顺序）。
+
+    为什么按节取而不是按全局顺序取前 N：目录路的块是按章节顺序排的，
+    选中三节时前面第一节就有 8 块，全局取前 6 全是它——而真正的答案可能在第
+    三节（实测「位置触发」选中 PEG 三节，第一名 3.36 在第三节，前置的却是
+    第一节里精排 0.000x 的普通块，最后一条都没进 prompt）。
+
+    目录映射是「LLM 从手册目录里按功能语义挑章节」，对「位置触发 / 飞拍」这类
+    没有稳定中英对照的黑话是唯一有效的定位手段；但它的 rrf 分数天然偏低
+    （一路召回、候选少），不前置就会被 DOC_CAP「一本文档最多 3 条」挤掉。
+    """
+    head: list[dict] = []
+    per: dict[int, int] = {}
+    for c in ranked:
+        if not c.get("catalog_hit"):
+            continue
+        key = c.get("catalog_section") or 0
+        if per.get(key, 0) >= per_section:
+            continue
+        per[key] = per.get(key, 0) + 1
+        head.append(c)
+        if len(head) >= limit:
+            break
+    if not head:
+        return ranked
+    ids = {c["id"] for c in head}
+    return head + [c for c in ranked if c["id"] not in ids]
 
 
 def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
@@ -633,7 +724,11 @@ def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
 
     # 第一轮：合格文档各 1 条（分数闸 + 词闸）
     for key, c in reps.items():
-        if best_score > 0 and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
+        # 目录命中的块不看分数闸：跨语言精排分整体偏低（中文问英文手册），
+        # 用相对门槛去剪，会把「LLM 从目录里选中、精排也认可」的块一起剪掉
+        # （实测「位置触发怎么配置」最佳分只有 0.23，门槛 0.10，最后只剩 1 条）。
+        if best_score > 0 and not c.get("catalog_hit") \
+                and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
             continue  # 只沾到边
         if not has_term(c):
             continue  # 这本手册的候选里没有这个问题词
@@ -647,17 +742,28 @@ def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
     # 补位顺序：标题里就写着这个命令名的块优先（词条本体），章节清单块排后面。
     # 用稳定排序，组内仍保持分数从高到低；没有命令词时两组同级，顺序不变。
     if len(picked) < keep:
+        best_key = _doc_key(ranked[0])
         ordered = sorted(ranked, key=lambda c: 0 if _title_hits(c) else 1)
         for c in ordered:
             if c["id"] in picked_ids:
                 continue
             key = _doc_key(c)
-            if used.get(key, 0) >= per_doc_cap:
+            # 目录映射命中的块豁免单文档配额：否则同一本手册里选中的第二个章节
+            # 会被「一本文档最多 DOC_CAP 条」挡掉，前面那一路就白做了。
+            if used.get(key, 0) >= per_doc_cap and not c.get("catalog_hit"):
                 continue
             if not has_term(c):
                 continue
-            if best_score > 0 and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
-                continue  # 补位也不收弱相关块
+            # 同一本文档内部放宽一档：跨语言检索的绝对分整体偏低（中文问英文手册，
+            # 正确块常见 0.6~0.8 而不是 0.95），死守「全局最佳 × rel_floor」会把同一章
+            # 的正确片段全剪掉（实测「回零方式」只留下 Table 4-2 一块，2.2 各方法小节全丢）。
+            # 只在「本就有像样命中」（best ≥ _SAME_DOC_MIN）时放宽，避免把整本无关手册塞进来。
+            floor = rel_floor
+            if key == best_key and best_score >= _SAME_DOC_MIN:
+                floor = rel_floor * _SAME_DOC_RELAX
+            if best_score > 0 and not c.get("catalog_hit") \
+                    and float(c.get("rerank_score") or 0.0) < best_score * floor:
+                continue  # 补位也不收弱相关块（目录命中的块除外，理由同上）
             picked.append(c)
             picked_ids.add(c["id"])
             used[key] = used.get(key, 0) + 1
@@ -848,18 +954,22 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     rerank：启用时先多召回一批（rerank_top_n），用本地 reranker 精排后取 rerank_keep 条。
     history_hint：上一轮用户提问。本轮是省略式追问（「详细介绍下 ACS 的」）时，
     把它拼回检索查询，主题才不会丢（实测不拼时这轮退化成讲 ACS 架构、完全没提 JOG）。
+
+    跨语言（2026-12-02）：中文假设手册是英文——索引里没有中文对照，中文 bigram 在英文
+    正文 0 命中。这里在召回前把中文概念扩成英文术语（query_expand），关键词/向量各多一路，
+    使「回零方式」能命中 `Homing Methods`、「反馈类型」能命中 `E_TYPE`。纯查询侧改写，
+    不需要重建索引；config.retrieval.cross_lingual_expand / expand_llm_fallback 可关。
     """
-    if top_k is None or min_similarity is None or rerank is None:
-        params = config_service.retrieval_params(conn)
-        top_k = params["top_k"] if top_k is None else top_k
-        min_similarity = params["min_similarity"] if min_similarity is None else min_similarity
-        if rerank is None:
-            rerank = {
-                "enabled": params["rerank_enabled"],
-                "model_path": params["rerank_model_path"],
-                "top_n": params["rerank_top_n"],
-                "keep": params["rerank_keep"],
-            }
+    params = config_service.retrieval_params(conn)
+    top_k = params["top_k"] if top_k is None else top_k
+    min_similarity = params["min_similarity"] if min_similarity is None else min_similarity
+    if rerank is None:
+        rerank = {
+            "enabled": params["rerank_enabled"],
+            "model_path": params["rerank_model_path"],
+            "top_n": params["rerank_top_n"],
+            "keep": params["rerank_keep"],
+        }
     pred = _scope_predicate(conn, scope)
     # 省略式追问（「详细介绍下 ACS 的」「增量式介绍下」）本身立不住主题：把上一轮提问
     # 拼回来再检索。本轮自己带命令名（`PEG_I`）时不拼——用户明确换了对象，以本轮为准。
@@ -874,41 +984,108 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 精排查询保留限定语：「peg」→「peg 增量式」。只拿 `peg` 去精排时，任何含 PEG 的段落
     # 分数都很高，5.7.2.3 EnablePEG（C# 结构函数）会压过 2.4.5 PEG_I（增量 PEG 参数）——
     # 实测 `peg` 精排 p908 得 0.94、p110 只有 0.80 落榜；带上限定语后 p110 与笔记 PEG_I 一起进前 3。
-    rerank_q = f"{focus} {qualifier}".strip() if qualifier else focus
+    rerank_q = _rerank_query(search_q, focus, qualifier)
+
+    # 跨语言扩展（2026-12-02）：中文概念 → 英文术语。
+    # 手册是英文 PDF、索引里没有中文对照，`回零方式` 的 bigram 在英文正文里 0 命中
+    # （实测 ACS 手册前 60 条 0 条），只剩向量一路，答案常常落在章节概览块上。
+    # 把概念翻成 homing / E_TYPE 后 FTS 立刻能命中词条本体，且不需要重建索引。
+    xq = (
+        query_expand.expand(conn, search_q, allow_llm=params.get("expand_llm_fallback", True))
+        if params.get("cross_lingual_expand", True)
+        else {"terms": [], "queries": [], "vec_text": "", "source": ""}
+    )
+    if xq["terms"]:
+        logger.info("查询扩展（%s）：%r → %s", xq["source"], search_q, xq["terms"])
+
+    # 目录映射路（第二层，2026-12-02）：中文黑话 → 手册章节标题。
+    # 「位置触发」「飞拍」这类说法没有稳定的中英对照——手册里叫 Position Event Generation，
+    # 直译成 position trigger 反而 0 命中。这条路不打字面，而是把手册目录摊给 LLM，
+    # 让它按功能语义挑最相关的 1~3 个章节，再回表取块，作为独立一路进 RRF。
+    # 术语表已经认出来的概念不再走这条路（多花 2~4s 选章节，边际收益很低）。
+    cq = {"sections": [], "source": "", "candidates": 0}
+    if params.get("catalog_expand", True) and not xq.get("glossary_hit"):
+        try:
+            cq = catalog.select(conn, search_q, scope, allow_llm=params.get("catalog_llm", True))
+        except Exception as e:  # noqa: BLE001 —— 目录映射失败绝不能阻断检索
+            logger.warning("目录映射失败（跳过该路）：%s", str(e)[:160])
+    cat_rows: list[dict] = []
+    if cq["sections"]:
+        logger.info("目录映射（%s）：%r → %s", cq["source"], search_q,
+                    [s.title for s in cq["sections"]])
+        try:
+            cat_rows = _enrich(conn, catalog.chunks_of(conn, cq["sections"]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("目录召回取块失败（跳过该路）：%s", str(e)[:160])
+
+    # 检索轨迹（诊断用）：调用方（_generate_worker）把它落进 rag_retrieval_log，
+    # 事后才能回答「这个问题当时扩展成了什么、命中了哪些块」。放在这里而不是返回值
+    # 里临时拼，是为了两处 return（精排/未精排）共用同一份快照。
+    trace = {
+        "search_q": search_q,
+        "focus": focus,
+        "expanded": list(xq["terms"]),
+        "expanded_source": xq["source"],
+        "catalog": [s.as_dict() for s in cq["sections"]],
+        "catalog_source": cq["source"],
+    }
+
+    # 非全库范围时两路都要过取：scope 过滤发生在召回之后，先截断会让范围内的块
+    # 根本进不了候选池（实测品牌=ACS 时，全局 top50 里只有 4 条属于 ACS）。
+    wide = not _scope_is_all(scope)
+    fts_fetch = FTS_FETCH * 4 if wide else FTS_FETCH
+    vec_fetch = VEC_FETCH * 4 if wide else VEC_FETCH
 
     # 关键词路（FTS5，V2 spike phrase_expr：短语邻接 + token 精确）
-    # 用聚焦后的查询：长问句按整句切 bigram 时，笔记里的「指令/手册/怎么」会把名额占满，
+    # 主路用聚焦后的查询：长问句按整句切 bigram 时，笔记里的「指令/手册/怎么」会把名额占满，
     # 手册里的词条反而进不了候选池（实测 ACSPL 的 2.6.2 JOG 就是这样丢的）。
-    fts_rows: list[dict] = []
-    expr = textutil.phrase_expr(focus or search_q)
-    if expr:
-        rows = conn.execute(
-            "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page"
-            " FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
-            " WHERE chunk_fts MATCH ? ORDER BY rank LIMIT ?",
-            (expr, FTS_FETCH),
-        ).fetchall()
-        fts_rows = _enrich(conn, [dict(r) for r in rows])
+    # 扩展词各占一路（一路一个概念），命中词条本体的能力比中文 bigram 强得多。
+    fts_lists: list[list[dict]] = []
+    for one in [focus or search_q, *xq["queries"]]:
+        expr = textutil.phrase_expr(one or "")
+        if not expr:
+            continue
+        try:
+            rows = conn.execute(
+                "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page"
+                " FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
+                " WHERE chunk_fts MATCH ? ORDER BY rank LIMIT ?",
+                (expr, fts_fetch),
+            ).fetchall()
+        except sqlite3.OperationalError as e:  # 扩展词带 MATCH 特殊字符时：单路失败不拖垮整体
+            logger.warning("关键词检索失败（%r）：%s", one, str(e)[:120])
+            continue
+        if rows:
+            fts_lists.append(_enrich(conn, [dict(r) for r in rows]))
 
     # 向量路（embedding 已配置且库中存在向量时启用；R4 维度一致性由 model_id 保证）
-    vec_rows: list[dict] = []
+    # 中文原句 + 英文扩展各查一次 KNN：前者管语义，后者管术语对齐（跨语言手册必需）。
+    vec_lists: list[list[dict]] = []
     vector_used = False
     has_vec = conn.execute("SELECT 1 FROM chunk_vec LIMIT 1").fetchone() is not None
     if has_vec:
+        qtexts = [search_q] + ([xq["vec_text"]] if xq["vec_text"] else [])
         try:
-            qvec = indexer._embed_texts(conn, [search_q])  # 未配置返回 None（FTS-only 降级）
-            if qvec:
-                vector_used = True
-                qjson = json.dumps(qvec[0])
-                # 相似度阈值用 vec_distance_cosine 实测（不依赖向量是否归一化），
-                # 低于阈值的候选直接不参与 RRF：宁可少给几块，也别把不相关的内容喂给模型
-                rows = conn.execute(
-                    "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page,"
-                    " vec_distance_cosine(v.embedding, ?) AS cos_dist"
-                    " FROM chunk_vec v JOIN chunk c ON c.id=v.rowid"
-                    " WHERE v.embedding MATCH ? AND k=?",
-                    (qjson, qjson, VEC_FETCH),
-                ).fetchall()
+            qvecs = indexer._embed_texts(conn, qtexts)  # 未配置返回 None（FTS-only 降级）
+        except Exception as e:  # noqa: BLE001 —— 向量化失败降级为纯关键词（不阻断问答）
+            logger.warning("查询向量化失败，降级纯关键词：%s", str(e)[:160])
+            qvecs = None
+        if qvecs and len(qvecs) == len(qtexts):
+            for qvec in qvecs:
+                qjson = json.dumps(qvec)
+                try:
+                    # 相似度阈值用 vec_distance_cosine 实测（不依赖向量是否归一化），
+                    # 低于阈值的候选直接不参与 RRF：宁可少给几块，也别把不相关内容喂给模型
+                    rows = conn.execute(
+                        "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type, c.manual_id, c.page,"
+                        " vec_distance_cosine(v.embedding, ?) AS cos_dist"
+                        " FROM chunk_vec v JOIN chunk c ON c.id=v.rowid"
+                        " WHERE v.embedding MATCH ? AND k=?",
+                        (qjson, qjson, vec_fetch),
+                    ).fetchall()
+                except sqlite3.OperationalError as e:
+                    logger.warning("向量检索失败，跳过该路：%s", str(e)[:160])
+                    continue
                 kept = []
                 for r in rows:
                     item = dict(r)
@@ -916,22 +1093,42 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                     kept.append(item)
                 if min_similarity and min_similarity > 0:
                     kept = [r for r in kept if r["similarity"] >= min_similarity]
-                vec_rows = _enrich(conn, kept)
-        except Exception as e:  # noqa: BLE001 —— 向量路失败降级为纯关键词（不阻断问答）
-            logger.warning("向量检索失败，降级纯关键词：%s", e)
+                if kept:
+                    vec_lists.append(_enrich(conn, kept))
+            vector_used = bool(vec_lists)
 
     # 命令/变量名精确匹配路（手册问答）：中文 bigram 会把 RSNAP / SD 这类短命令名淹没，
     # 单开一路按词边界匹配，权重更高，命中词条本体时能直接顶到前面。
     cmd_rows = _command_rows(conn, search_q)
 
     # RRF 融合（去重：同一 chunk 取各路较优排名叠加）
+    # 权重口径：主关键词路 1.0；扩展关键词路 0.9（英文术语是「借来」的，略低于用户原话）；
+    # 主向量路 1.0、扩展语义路 0.8（术语对齐是助攻）；命令路 1.8（精确命中词条最值钱）。
+    weighted: list[tuple[list[dict], float]] = []
+    if fts_lists:
+        weighted.append((fts_lists[0], 1.0))
+        weighted.extend((lst, 0.9) for lst in fts_lists[1:])
+    weighted.extend((lst, 1.0 if i == 0 else 0.8) for i, lst in enumerate(vec_lists))
+    weighted.append((cmd_rows, CMD_WEIGHT))
+    # 目录路：LLM 按语义挑出的章节，比关键词更接近用户真正想问的功能。
+    # 但它带推测成分（选错就会引入噪声），所以不压过命令名精确匹配，交给精排裁决。
+    if cat_rows:
+        weighted.append((cat_rows, CATALOG_WEIGHT))
+
     scores: dict[int, float] = {}
     first: dict[int, dict] = {}
-    for ranked, weight in ((fts_rows, 1.0), (vec_rows, 1.0), (cmd_rows, CMD_WEIGHT)):
-        for rank, chunk in enumerate(ranked):
+    # 排名按「范围内的名次」算，而不是全局名次：范围过滤发生在召回之后，若用全局名次
+    # 融合，范围外的行会挤占名次（品牌=ACS 时前 200 名里 196 条是别人的内容），
+    # 范围内的正确块拿到的分数被系统性压低（实测「回零方式」的 Homing Methods 表进不了前 15）。
+    for ranked, weight in weighted:
+        rank = 0
+        for chunk in ranked:
+            if not pred(chunk):
+                continue
             cid = chunk["id"]
             scores[cid] = scores.get(cid, 0.0) + weight / (RRF_K + rank + 1)
             first.setdefault(cid, chunk)
+            rank += 1
 
     merged = []
     # 启用 rerank 时先多召回一批候选，供 reranker 精排；否则直接按 top_k 截
@@ -943,37 +1140,71 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 同一段内容会成对出现、白占名额，模型还会误当成两个产品分别说明。
     # 按正文哈希去重，保留排名靠前的那一条（名字更准确的那本通常分更高）。
     seen_text: set[str] = set()
+    cat_meta = {c["id"]: c.get("catalog_section") or 0 for c in cat_rows}
     for cid, score in sorted(scores.items(), key=lambda kv: -kv[1]):
         chunk = first[cid]
         chunk["rrf_score"] = round(score, 6)
+        if cid in cat_meta:
+            chunk["catalog_hit"] = True   # 目录映射命中（供 _select_with_coverage 放宽配额）
+            chunk["catalog_section"] = cat_meta[cid]
         if is_toc_only(chunk):
             continue  # 只有标题的目录块：不占 top_k，也别喂给模型
-        if pred(chunk):
-            digest = textutil.content_hash_text(chunk.get("content") or "")
-            if digest in seen_text:
-                continue  # 其它手册里的同一段内容（重复入库的副本）
-            seen_text.add(digest)
-            merged.append(chunk)
+        # 范围判定已经在融合阶段做过（见上面的 in-scope 名次），这里不再重复
+        digest = textutil.content_hash_text(chunk.get("content") or "")
+        if digest in seen_text:
+            continue  # 其它手册里的同一段内容（重复入库的副本）
+        seen_text.add(digest)
+        merged.append(chunk)
         if len(merged) >= collect_limit:
             break
+
+    # 目录命中的块保底进候选池：目录路只有一到几次召回、排名还靠后，
+    # rrf 分数天然低于多路叠加的块，按分数截断时会被整段切掉
+    # （实测「位置触发」的真正答案 3.36 Position Event Generation 排在第 60 名开外）。
+    # 这一路是「行业黑话定位」的唯一手段，丢了就等于没做。
+    if cat_meta:
+        present = {c["id"] for c in merged}
+        extra: list[dict] = []
+        for cid, sec_idx in cat_meta.items():
+            if cid in present:
+                continue
+            chunk = first.get(cid)
+            if chunk is None or is_toc_only(chunk):
+                continue
+            chunk["catalog_hit"] = True
+            chunk["catalog_section"] = sec_idx
+            extra.append(chunk)
+            if len(extra) >= CATALOG_PRIORITY * 2:
+                break
+        merged.extend(extra)
+
+    # 目录命中的块前置，目的是**保证进候选池**（送精排的那批），不是决定最终顺序——
+    # 最终顺序仍由精排分排。目录块 rrf 分天然偏低，不前置会在 _diversify 的 15 条里
+    # 只剩一条（实测「位置触发怎么配置」选中三节，候选池里只留下 1 块）。
+    merged = _catalog_first(merged)
 
     if rerank.get("enabled") and len(merged) > 1:
         model_path = rerank.get("model_path") or ""
         if reranker.enabled(model_path):
-            # 先按文档限流再送重排：否则长问句的候选池会被单一文档（笔记/最像的那一本）占满
-            merged = _diversify(merged, fetch_limit)
+            # 先按文档限流再送重排：否则长问句的候选池会被单一文档（笔记/最像的那一本）占满。
+            # 但范围已经收窄（品牌/客户/当前手册）时不再按文档砍——此时候选本来就在
+            # 用户指定的几本里，砍掉只会把同一本手册的相邻词条挤出去（实测品牌=ACS 问
+            # 「反馈类型」，E2_TYPE 那两节被配额挡在精排之外）。
+            quota = fetch_limit if wide else _per_doc_quota(merged, fetch_limit)
+            merged = _diversify(merged, fetch_limit, per_doc=quota)
             before = merged
-            # 重排只看命令名（追问时加上限定语），别让「怎么用」这类文字整体压分
+            # 精排用 rerank_q（中文原句，保留品牌词，见 _rerank_query）；
+            # 名额分配仍按 focus 抽命令名——词闸只认「问题里那个命令/变量」，不能被品牌词带偏。
             scored = reranker.rerank_scored(rerank_q, merged, model_path)
             if scored is not None:
                 # 精排后不直接截断，再按文档分配最终名额（跨产品覆盖）
-                merged = _select_with_coverage(scored, rerank["keep"], rerank_q)
+                merged = _select_with_coverage(scored, rerank["keep"], focus or rerank_q)
                 merged = _expand_siblings(conn, merged)
                 return {"chunks": merged, "vector_used": vector_used, "reranked": True,
-                        "rerank_candidates": len(before)}
-    merged = _select_with_coverage(merged, top_k, rerank_q or search_q)
+                        "rerank_candidates": len(before), **trace}
+    merged = _select_with_coverage(merged, top_k, focus or rerank_q or search_q)
     merged = _expand_siblings(conn, merged)
-    return {"chunks": merged, "vector_used": vector_used, "reranked": False}
+    return {"chunks": merged, "vector_used": vector_used, "reranked": False, **trace}
 
 
 # ---- Prompt 组装 --------------------------------------------------------------
@@ -1118,6 +1349,81 @@ def _finish_message(conn, message_id: int, session_id: int, content: str, model_
     conn.commit()
 
 
+def log_retrieval(conn, message_id: int, session_id: int, question: str,
+                  scope: dict, result: dict, elapsed_ms: int) -> bool:
+    """记录一次检索的输入 / 改写 / 命中（诊断样本，best-effort）。
+
+    背景（2026-12-02）：跨语言检索的缺口只能靠「用户说没查到」发现，事后无法复盘。
+    这张表把每次检索的原始问题、实际查询、扩展词、命中的块一次记全，之后用
+    retrieval_report.py 反查差评样本，按真实需求补别名表（方案 B），而不是预先猜覆盖率。
+
+    写失败只记 warning、返回 False：诊断数据绝不能影响问答主链路（database is locked 时尤甚）。
+    """
+    chunks = result.get("chunks") or []
+    top = chunks[0].get("rerank_score") if chunks else None
+    try:
+        conn.execute(
+            "INSERT INTO rag_retrieval_log (message_id, session_id, question, search_q,"
+            " expanded, expanded_src, scope_json, chunk_ids, chunk_count, top_score,"
+            " reranked, vector_used, elapsed_ms, catalog, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(message_id) DO UPDATE SET question=excluded.question,"
+            " search_q=excluded.search_q, expanded=excluded.expanded,"
+            " expanded_src=excluded.expanded_src, scope_json=excluded.scope_json,"
+            " chunk_ids=excluded.chunk_ids, chunk_count=excluded.chunk_count,"
+            " top_score=excluded.top_score, reranked=excluded.reranked,"
+            " vector_used=excluded.vector_used, elapsed_ms=excluded.elapsed_ms,"
+            " catalog=excluded.catalog",
+            (
+                message_id, session_id, question,
+                result.get("search_q") or "",
+                json.dumps(result.get("expanded") or [], ensure_ascii=False),
+                result.get("expanded_source") or "",
+                json.dumps(scope or {}, ensure_ascii=False),
+                json.dumps([c.get("id") for c in chunks]),
+                len(chunks),
+                float(top) if top is not None else None,
+                1 if result.get("reranked") else 0,
+                1 if result.get("vector_used") else 0,
+                elapsed_ms,
+                json.dumps({
+                    "source": result.get("catalog_source") or "",
+                    "sections": [s.get("title") for s in (result.get("catalog") or [])],
+                }, ensure_ascii=False),
+                _now(),
+            ),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error as e:  # noqa: BLE001 —— 含 database is locked
+        logger.warning("检索日志写入失败（不影响回答）：%s", str(e)[:140])
+        return False
+
+
+FEEDBACK_VALUES = ("up", "down")
+
+
+def set_feedback(conn, message_id: int, feedback: str | None) -> dict | None:
+    """给一条回答打标：up / down / None（取消评价）。消息不存在返回 None。
+
+    log 行不存在（升级前的老消息）时 logged=False，但请求算成功——前端不该因为
+    「这条没赶上记日志」而弹错误。
+    """
+    if feedback is not None and feedback not in FEEDBACK_VALUES:
+        raise ValueError("bad_feedback")
+    row = conn.execute(
+        "SELECT 1 FROM rag_message WHERE id=? AND role='assistant'", (message_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    cur = conn.execute(
+        "UPDATE rag_retrieval_log SET feedback=?, feedback_at=? WHERE message_id=?",
+        (feedback, _now() if feedback else None, message_id),
+    )
+    conn.commit()
+    return {"message_id": message_id, "feedback": feedback, "logged": cur.rowcount > 0}
+
+
 def _last_session_brand(conn, session_id: int) -> list[str]:
     """本会话最近一次明确指定的品牌（提问里点名，或前端选了品牌范围）。
 
@@ -1213,10 +1519,15 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             history = _load_history(conn, session_id, user_message_id, params["history_turns"])
             prevs = [m["content"] for m in history if m.get("role") == "user"][-2:]
             prev_question = " ".join(p.strip() for p in prevs if p and p.strip()) or None
+            t_ret = time.perf_counter()
             result = retrieve(conn, question, scope, top_k=params["top_k"],
                               min_similarity=params["min_similarity"],
                               history_hint=prev_question)
+            elapsed_ms = int((time.perf_counter() - t_ret) * 1000)
             chunks = result["chunks"]
+            # 检索样本先落库（best-effort）：无命中分支下面会直接 return，
+            # 而「一条都没捞到」恰恰是最该留证的那类情况。
+            log_retrieval(conn, message_id, session_id, question, scope, result, elapsed_ms)
             if result.get("reranked"):
                 logger.info("reranker 精排：%d 候选 → 取 %d 条", result.get("rerank_candidates", 0), len(chunks))
 

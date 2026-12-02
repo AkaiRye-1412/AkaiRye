@@ -113,7 +113,10 @@ export function renderMarkdown(text: string): string {
   if (!text) return ''
   const { text: stashed, math } = extractMath(text)
   const html = marked.parse(stashed, { async: false })
-  const safe = DOMPurify.sanitize(html, {
+  // 本地图片协议 attachment://<sha>.png → 同源地址。必须在消毒**前**换：
+  // DOMPurify 只认 http/https/mailto/tel 与相对地址，未知协议会被当成危险 src 整条剥掉。
+  const withLocal = html.replace(/(src|href)="attachment:\/\//g, '$1="/api/attachments/')
+  const safe = DOMPurify.sanitize(withLocal, {
     FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input'],
     ADD_ATTR: ['target'],
   })

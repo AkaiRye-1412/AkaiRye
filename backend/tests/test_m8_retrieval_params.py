@@ -72,6 +72,12 @@ def test_defaults_returned_when_not_configured(client):
         "rerank_model_path": "",
         "rerank_top_n": 30,
         "rerank_keep": 8,
+        # 跨语言扩展（2026-12-02）：默认开启，否则中文问英文手册搜不到词条
+        "cross_lingual_expand": True,
+        "expand_llm_fallback": True,
+        # 目录映射（2026-12-02）：默认开启，专治术语表收不全的行业黑话
+        "catalog_expand": True,
+        "catalog_llm": True,
     }
 
 

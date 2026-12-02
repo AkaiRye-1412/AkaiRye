@@ -130,6 +130,39 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v9 完成（笔记品牌标签 note_brand：多值，path/tag/content/manual）")
 
+    if 10 not in applied:
+        conn.executescript(_RETRIEVAL_LOG_V10_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (10, 'rag_retrieval_log', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v10 完成（检索日志 rag_retrieval_log：问题 / 扩展词 / 命中块 / 用户反馈）")
+
+    if 11 not in applied:
+        # 目录映射（第二层）：记下这次 LLM 从手册目录里选了哪几节、走没走通。
+        # 复盘「位置触发 / 飞拍」这类问题时要看的是「当时选中了哪节、是不是选错」，
+        # 光看命中块看不出来——选对了但块没进 prompt，和压根没选中，处理方向完全不同。
+        conn.execute("ALTER TABLE rag_retrieval_log ADD COLUMN catalog TEXT")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (11, 'retrieval_log_catalog', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v11 完成（检索日志增加 catalog 列：目录映射选中的章节）")
+
+    if 12 not in applied:
+        # 附件（图片）：正文里写 attachment://<name>，图片本体在 vault/_attachments/。
+        # 这张表**不是**读取所必需的（读接口磁盘优先），只用于孤儿清理与统计——
+        # 换机器只搬 vault 不搬库时，图照样显示，只是暂时没元数据。
+        conn.executescript(_ATTACHMENT_V12_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (12, 'attachment', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v12 完成（附件元数据 attachment：内容寻址，读取不依赖本表）")
+
 
 # v3：M7 存量整理（03 文档 6 章三期表预留的落位）。
 # - cleanup_item.before_content 保存执行前的完整原文，回滚按字节还原（只写头部 ≠ 只回滚头部：
@@ -229,6 +262,58 @@ CREATE TABLE IF NOT EXISTS note_brand (
 );
 CREATE INDEX IF NOT EXISTS idx_note_brand_brand ON note_brand (brand);
 CREATE INDEX IF NOT EXISTS idx_note_brand_path  ON note_brand (note_path);
+"""
+
+
+# v12：附件（图片）元数据。
+# 正文里写 attachment://<sha16>.png，图片本体在 vault/_attachments/<年>/。
+# 这张表**不是**读取所必需的（GET /api/attachments 磁盘优先）——换机器只搬 vault
+# 不搬库时图照样显示，只是暂时没元数据。它存在的意义是孤儿清理与容量统计。
+_ATTACHMENT_V12_SQL = """
+CREATE TABLE IF NOT EXISTS attachment (
+    name       TEXT PRIMARY KEY,                -- <sha256 前16位>.<ext>，内容寻址
+    rel_path   TEXT NOT NULL,                   -- vault 相对路径（_attachments/2026/xxx.png）
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    orig_name  TEXT,                            -- 上传时的原始文件名，仅作展示
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachment_created ON attachment (created_at);
+"""
+
+
+# v10：检索日志（诊断用，不是业务真相源）。
+# 目的：跨语言检索改完后，靠真实提问定位「还差哪些词」。原问题（中文概念 → 英文手册）
+# 只能靠用户口头反馈发现，事后无法复盘——这张表把每次检索的输入/改写/命中一次性记下来，
+# 之后用 retrieval_report.py 反查差评与低分问题，按真实需求补别名表（方案 B）。
+# - message_id 唯一：一条 assistant 消息对应一条检索记录，反馈按消息定位；
+# - chunk_ids 存最终进 prompt 的块（JSON 数组，按顺序），top_score 为首条精排分（无精排为 NULL）；
+# - feedback 由用户点👍/👎写入，NULL = 未评价（绝大多数会是 NULL，只统计有信号的）；
+# - message_id / session_id 刻意不设外键：这是诊断样本，不是业务数据。用户清空会话时
+#   消息会删掉，但「这个问题当时没检索好」的证据必须留下——否则最该看的差评样本
+#   恰好随清空一起消失。悬空 id 只作溯源线索，统计不依赖它。
+_RETRIEVAL_LOG_V10_SQL = """
+CREATE TABLE IF NOT EXISTS rag_retrieval_log (
+    id           INTEGER PRIMARY KEY,
+    message_id   INTEGER,                     -- 溯源用，消息删除后允许悬空
+    session_id   INTEGER,
+    question     TEXT NOT NULL,               -- 用户原话
+    search_q     TEXT,                        -- 实际检索查询（追问时含继承的上一轮主题）
+    expanded     TEXT,                        -- JSON：扩展出的英文检索词
+    expanded_src TEXT,                        -- glossary | llm | ''（未扩展）
+    scope_json   TEXT,                        -- 本轮生效的检索范围
+    chunk_ids    TEXT,                        -- JSON 数组：最终进 prompt 的 chunk id
+    chunk_count  INTEGER NOT NULL DEFAULT 0,
+    top_score    REAL,                        -- 首条精排分（未精排为 NULL）
+    reranked     INTEGER NOT NULL DEFAULT 0,
+    vector_used  INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms   INTEGER,                     -- 检索耗时（不含 LLM 生成）
+    feedback     TEXT CHECK (feedback IN ('up','down')),
+    feedback_at  TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rrl_message ON rag_retrieval_log (message_id);
+CREATE INDEX IF NOT EXISTS idx_rrl_created ON rag_retrieval_log (created_at);
 """
 
 

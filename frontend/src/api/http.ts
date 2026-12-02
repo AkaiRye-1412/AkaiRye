@@ -61,6 +61,12 @@ export const http = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  /**
+   * multipart 上传：**不能**带 Content-Type，必须让浏览器自己补 `boundary`，
+   * 所以这里用空 headers 覆盖掉 request() 默认的 application/json。
+   */
+  upload: <T>(path: string, body: FormData) =>
+    request<T>(path, { method: 'POST', body, headers: {} }),
   put: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) }),
   patch: <T>(path: string, body?: unknown) =>

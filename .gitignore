@@ -49,3 +49,6 @@ Thumbs.db
 # ================= 临时文件 =================
 *.tmp
 *.bak
+
+# 实例级配置（db_file_dir 是本机绝对路径，换机器必须重设）
+data/instance.json

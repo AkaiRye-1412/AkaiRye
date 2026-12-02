@@ -589,11 +589,18 @@ def rescan_all(conn) -> int:
     jobs: list[tuple[Path, str, str]] = []  # (abs_path, rel_key, source)
     covered: list[Path] = []
     # 草稿箱（当前配置的 + 默认位置的）：无论配到哪个根目录下都不建 note_file 行
-    draft_dirs = draft_excluded_dirs(conn)
+    # 附件目录（_attachments）同理：图片不是笔记，即使将来有人往里放 .md 也不该进列表
+    skip_dirs = draft_excluded_dirs(conn)
+    try:
+        attach_dir = vault_root(conn) / "_attachments"
+        if attach_dir.is_dir():
+            skip_dirs.append(attach_dir)
+    except (KeyError, OSError):
+        pass  # vault 未配置：下面各根目录本来就都为空
 
-    def _is_draft(abs_path: Path) -> bool:
+    def _skip(abs_path: Path) -> bool:
         rp = abs_path.resolve()
-        for d in draft_dirs:
+        for d in skip_dirs:
             try:
                 if rp.is_relative_to(d):
                     return True
@@ -607,7 +614,7 @@ def rescan_all(conn) -> int:
             continue
         covered.append(root)
         for abs_path in sorted(root.rglob("*.md")):
-            if abs_path.is_file() and not _is_draft(abs_path):
+            if abs_path.is_file() and not _skip(abs_path):
                 key = (
                     abs_path.relative_to(root).as_posix()
                     if root == primary
@@ -621,7 +628,7 @@ def rescan_all(conn) -> int:
             continue
         covered.append(root)
         for abs_path in sorted(root.rglob("*.md")):
-            if abs_path.is_file() and not _is_draft(abs_path):
+            if abs_path.is_file() and not _skip(abs_path):
                 jobs.append((abs_path, abs_path.as_posix(), "memo"))
 
     # 知识库资料目录（「数据库索引位置」）：绝对主键，note_type='kb'（进索引不进售后/随手列表）
@@ -630,7 +637,7 @@ def rescan_all(conn) -> int:
             continue
         covered.append(root)
         for abs_path in sorted(root.rglob("*.md")):
-            if abs_path.is_file() and not _is_draft(abs_path):
+            if abs_path.is_file() and not _skip(abs_path):
                 jobs.append((abs_path, abs_path.as_posix(), "kb"))
 
     # 其他白名单目录（知识库附加目录）：绝对主键，按 frontmatter 判定是否 memo
@@ -639,7 +646,7 @@ def rescan_all(conn) -> int:
             continue
         covered.append(ext_dir)
         for abs_path in sorted(ext_dir.rglob("*.md")):
-            if abs_path.is_file() and not _is_draft(abs_path):
+            if abs_path.is_file() and not _skip(abs_path):
                 jobs.append((abs_path, abs_path.as_posix(), ""))
 
     for abs_path, rel, source in jobs:
