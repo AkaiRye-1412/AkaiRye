@@ -19,6 +19,25 @@ from app.services import attachments
 
 router = APIRouter(prefix="/api/attachments", tags=["attachments"])
 
+# 与正文里写的路径同形的别名路由：`_attachments/<年>/<name>`。
+# 正文是给 Obsidian 看的 vault 相对路径，浏览器也会照原样去请求它；如果这里没有实体路由，
+# SPA 兜底会返回 index.html（200 + text/html），`<img>` 就变成裂图——而且不报错，很难查。
+# 有了这条，图片地址自己就成立：不依赖前端是否把路径改写成 /api/attachments/...，
+# 也就不会因为浏览器还挂着旧版前端而失效。
+raw_router = APIRouter(tags=["attachments"])
+
+
+def _file_response(target: Path) -> FileResponse:
+    """内容寻址 ⇒ 同名同内容，可设 immutable 长缓存。"""
+    return FileResponse(
+        target,
+        media_type=attachments.mime_of(target),
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
 
 @router.post("", status_code=201)
 async def upload_attachment(
@@ -77,11 +96,25 @@ def get_attachment(name: str, conn: Connection = Depends(get_db)) -> FileRespons
         raise HTTPException(
             status_code=404, detail={"code": "attachment_not_found", "message": "图片不存在"}
         )
-    return FileResponse(
-        target,
-        media_type=attachments.mime_of(target),
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    return _file_response(target)
+
+
+@raw_router.get("/_attachments/{year}/{name}", include_in_schema=False)
+def get_attachment_by_vault_path(
+    year: str, name: str, conn: Connection = Depends(get_db)
+) -> FileResponse:
+    """`/_attachments/<年>/<name>`：正文里的相对路径原样可请求。
+
+    年份只做形状校验（4 位数字），真正定位仍按内容寻址的文件名走磁盘，
+    所以正文里即使年份写错也照样能显示——文件名全局唯一。
+    """
+    if not (len(year) == 4 and year.isdigit()):
+        raise HTTPException(
+            status_code=404, detail={"code": "attachment_not_found", "message": "图片不存在"}
+        )
+    target: Path | None = attachments.resolve(conn, name)
+    if target is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "attachment_not_found", "message": "图片不存在"}
+        )
+    return _file_response(target)

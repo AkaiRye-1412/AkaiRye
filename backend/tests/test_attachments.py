@@ -145,3 +145,24 @@ def test_attachments_dir_excluded_from_rescan(client):
         rows = {r["path"] for r in conn.execute("SELECT path FROM note_file").fetchall()}
     assert any("真笔记.md" in p for p in rows)
     assert not any("x.md" in p and "_attachments" in p for p in rows)
+
+
+def test_vault_relative_url_serves_bytes(client):
+    """正文里写的 `_attachments/<年>/<name>` 必须能直接请求到图片字节。
+
+    SPA 兜底会把这个路径当成前端路由返回 index.html（200 + text/html），
+    `<img>` 于是裂图且不报错；这条别名路由就是为它兜底的。
+    """
+    c, root = client
+    row = c.post("/api/attachments", files={"file": ("截图.png", PNG_1PX, "image/png")}).json()
+    year = next(p.name for p in (root / "_attachments").iterdir() if p.is_dir())
+
+    r = c.get(f"/_attachments/{year}/{row['name']}")
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "image/png"
+    assert r.content == PNG_1PX
+    assert "immutable" in r.headers["cache-control"]
+
+    # 年份形状不对 / 文件名不在白名单 → 404，而不是回落到 index.html
+    assert c.get(f"/_attachments/26/{row['name']}").status_code == 404
+    assert c.get(f"/_attachments/{year}/0123456789abcdef.png").status_code == 404

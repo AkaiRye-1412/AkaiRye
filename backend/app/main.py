@@ -204,6 +204,7 @@ def create_app() -> FastAPI:
     app.include_router(backups.router)
     app.include_router(terminal.router)
     app.include_router(repos.router)
+    app.include_router(attachments.raw_router)  # /_attachments/<年>/<name>，必须先于 SPA 兜底
     app.include_router(events.router)   # /ws/events
     app.include_router(terminal_ws.router)  # /ws/terminal/{tab_id}
 
