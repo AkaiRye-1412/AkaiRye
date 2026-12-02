@@ -204,30 +204,110 @@ export function toggleTaskLine(text: string, index: number): string | null {
 /**
  * 把正文里的本地图片地址换成同源接口地址。
  *
- * 两种都要认：
- * - `_attachments/2026/<sha>.webp`（当前写法）：vault 相对路径，Obsidian 原生可解析，
+ * 三种都要认：
+ * - `_attachments/2026/<sha>.webp`（本站上传的写法）：vault 相对路径，Obsidian 原生可解析，
  *   本站按文件名换成 `/api/attachments/<sha>.webp`。只取 basename 是因为文件名内容寻址、
  *   全局唯一，所以不需要知道它落在哪一年。
  * - `attachment://<sha>.webp`（早期写法）：老笔记/老草稿里还有，保留兼容。
+ * - **任意相对路径**（Obsidian 里粘的老图）：`00 Attachment/Pasted image 2026.png`
+ *   这类没有固定目录、文件名也不唯一的引用，交给 `/api/attachments/ref?ref=`
+ *   按「vault 相对路径 → 全库文件名」解析（后端 attachments.resolve_ref）。
+ *
+ * marked 会把 src 做百分号编码（空格 → %20），这里先解回来再整体编码进 ref 参数，
+ * 否则会变成 %2520，后端拿到的文件名就多了一个字面 `%20`。
  *
  * 必须在 DOMPurify **之前**做：消毒器只放行 http/https/mailto/tel 与相对地址，
  * 未知协议会被整条剥掉，图就静默消失了。
  */
 function rewriteLocalImages(html: string): string {
   const out = html.replace(/(src|href)="attachment:\/\//g, '$1="/api/attachments/')
-  return out.replace(
+  const withHex = out.replace(
     /(src|href)="((?:\.{1,2}\/)*_attachments\/[^"]*)"/g,
     (whole, attr: string, p: string) => {
       const name = p.split('/').pop() ?? ''
       return ATTACH_NAME_RE.test(name) ? `${attr}="/api/attachments/${name}"` : whole
     },
   )
+  // 剩下的相对地址（无协议、不以 / 开头）都是 vault 内的文件
+  return withHex.replace(/src="([^"]+)"/g, (whole, src: string) => {
+    if (!src || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(src)) return whole
+    let plain = src
+    try {
+      plain = decodeURIComponent(src)
+    } catch {
+      /* 非法转义就按原样送过去，后端按文件名兜底 */
+    }
+    return `src="/api/attachments/ref?ref=${encodeURIComponent(plain)}"`
+  })
+}
+
+/* ---------------- Obsidian 的图片写法 ---------------- */
+
+/**
+ * Obsidian 粘图默认写成 `![[Pasted image 20260606151551.png]]`（wiki 嵌入），
+ * 这不是标准 markdown，marked 会原样吐成一段文字 —— 于是老笔记里的图全变成
+ * 「![[Pasted image ....png]]」这种字样。这里在送进 marked 之前翻译成真正的 `<img>`。
+ *
+ * 规则按 Obsidian 来：
+ * - `![[图.png]]`         → 整幅宽度；
+ * - `![[图.png|300]]`     → 宽 300（纯数字当宽度）；
+ * - `![[图.png|说明]]`    → 说明当 alt；
+ * - `![[笔记]]` / `![[笔记#小节]]` → 不是图片，原样留着（转置是另一回事，不在这里做）。
+ *
+ * 代码块里的 `![[...]]` 是示例，不能动（mapOutsideCode 跳过围栏与行内代码）。
+ */
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i
+const WIKI_EMBED_RE = /!\[\[([^\]\n]{1,300})\]\]/g
+/** `![](带 空格 的路径)`：marked 认不出，得给目标套上尖括号才当链接解析。 */
+const MD_IMG_SPACE_RE = /!\[([^\]\n]*)\]\((?!\s*<)([^)\n]*\s[^)\n]*)\)/g
+
+function attrEscape(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function imageTag(ref: string, alt: string, width?: string): string {
+  const w = width ? ` width="${width}"` : ''
+  return `<img src="/api/attachments/ref?ref=${encodeURIComponent(ref)}" alt="${attrEscape(alt)}"${w}>`
+}
+
+/** 只对「非代码」的文本段做替换：围栏块与行内代码原样保留。 */
+function mapOutsideCode(text: string, fn: (seg: string) => string): string {
+  let out = ''
+  let last = 0
+  for (const seg of text.matchAll(CODE_SEGMENT_RE)) {
+    const start = seg.index ?? 0
+    out += fn(text.slice(last, start)) + seg[0]
+    last = start + seg[0].length
+  }
+  return out + fn(text.slice(last))
+}
+
+function expandObsidianImages(text: string): string {
+  if (!text.includes('![[') && !text.includes('](')) return text
+  return mapOutsideCode(text, (seg) => {
+    const withEmbeds = seg.replace(WIKI_EMBED_RE, (whole, raw: string) => {
+      const [head, ...rest] = raw.split('|')
+      const target = head.trim()
+      const path = target.split('#')[0].trim()
+      if (!path || !IMAGE_EXT_RE.test(path)) return whole // 非图片嵌入：不动
+      const hint = (rest[0] ?? '').trim()
+      const width = /^\d{1,4}$/.test(hint) ? hint : undefined
+      const name = path.split('/').pop() ?? '图片'
+      return imageTag(target, width ? name : hint || name, width)
+    })
+    // 带空格且没套尖括号的 markdown 图片：补上尖括号，否则 marked 整条不认
+    return withEmbeds.replace(MD_IMG_SPACE_RE, (whole, alt: string, dest: string) => {
+      if (dest.includes('"')) return whole // `![](a.png "标题")` 这种带 title 的，别乱动
+      return `![${alt}](<${dest}>)`
+    })
+  })
 }
 
 export function renderMarkdown(text: string): string {
   if (!text) return ''
   bindCheckboxHook()
-  const { text: stashed, math } = extractMath(text)
+  const expanded = expandObsidianImages(text)
+  const { text: stashed, math } = extractMath(expanded)
   const html = marked.parse(stashed, { async: false })
   const safe = DOMPurify.sanitize(rewriteLocalImages(html), {
     // 注意：input 不能整类禁掉，否则任务清单复选框会被削成空白（见 bindCheckboxHook）

@@ -10,7 +10,7 @@
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlite3 import Connection
 
@@ -81,6 +81,37 @@ async def upload_attachment(
             status_code=400,
             detail={"code": "path_invalid", "message": f"vault 路径不可用，无法保存图片：{exc}"},
         ) from exc
+
+
+@router.get("/ref", include_in_schema=False)
+def get_asset_by_ref(
+    ref: str = Query(..., min_length=1, max_length=600),
+    conn: Connection = Depends(get_db),
+) -> FileResponse:
+    """按 Obsidian 的写法直出 vault 内的图片。
+
+    为什么需要它：`![[Pasted image 20260606151551.png]]` 这类引用既没有内容寻址的文件名，
+    也没有固定目录（用户在 Obsidian 里把附件扔在 `00 Attachment/`、`_attachments/`
+    或者和笔记同级都有）。前端只能把原始引用整串带过来，由这里按
+    「vault 相对路径 → 全库按文件名」两段解析（见 attachments.resolve_ref）。
+
+    只出图片：解析函数对后缀做了白名单，越出 vault 的路径一律不认，
+    所以这个口子拿不到 .md / .py / 配置文件。
+    """
+    target = attachments.resolve_ref(conn, ref)
+    if target is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "attachment_not_found", "message": "图片不存在"}
+        )
+    # 不能和内容寻址的附件一样设 immutable：同名文件（截图重名）内容是会变的
+    return FileResponse(
+        target,
+        media_type=attachments.mime_of(target),
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/{name}")

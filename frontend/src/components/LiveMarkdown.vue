@@ -730,6 +730,13 @@ defineExpose({ focus, focusText })
 .blk-render :deep(p:last-child) {
   margin-bottom: 0;
 }
+/* 图片：Obsidian 老图（![[...]]）也走这里，别撑破纸面；width 属性（![[图|400]]）交给 max-width 收口 */
+.blk-render :deep(img) {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  vertical-align: bottom;
+}
 .blk-render :deep(ul),
 .blk-render :deep(ol) {
   margin: 4px 0;

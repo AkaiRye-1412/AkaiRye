@@ -23,6 +23,7 @@ DB 的 `attachment` 表只做元数据（孤儿清理、统计），**读取不�
 """
 
 import hashlib
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,95 @@ def find(conn, name: str) -> Path | None:
             return p
     p = root / name
     return p if p.is_file() else None
+
+
+# ---- 按 Obsidian 的引用写法找图（`![[Pasted image 1.png]]` / `![](00 Attachment/a.png)`）----
+#
+# 用户在 Obsidian 里粘贴的图，文件名是「Pasted image 20260606151551.png」这种自由文本，
+# 落在 `00 Attachment/` 之类的目录，既不是内容寻址、也不一定知道自己在哪。
+# Obsidian 的解析口径是「先按 vault 根相对路径找，找不到再按文件名全库匹配（取层级最浅的）」，
+# 这里照抄，才能让老笔记不改一个字就显示出来。
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+# 全库按文件名找图时跳过的目录：都是几千上万个非图片文件，走一遍纯浪费。
+SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".venv"}
+
+# 文件名 → 绝对路径。只在进程内缓存，vault 换了根就重建；
+# 命中不到时再重建一次，覆盖「刚拖进去一张图」的情况。
+_NAME_INDEX: dict[str, Path] = {}
+_NAME_INDEX_ROOT: Path | None = None
+
+
+def _build_name_index(root: Path) -> dict[str, Path]:
+    index: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            if Path(fn).suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            p = Path(dirpath) / fn
+            key = fn.lower()
+            prev = index.get(key)
+            # 同名多份（截图重名很常见）：取层级最浅的，与 Obsidian「shortest path」一致
+            if prev is None or len(p.parts) < len(prev.parts):
+                index[key] = p
+    return index
+
+
+def _name_index(root: Path, refresh: bool = False) -> dict[str, Path]:
+    global _NAME_INDEX, _NAME_INDEX_ROOT
+    if refresh or _NAME_INDEX_ROOT != root:
+        _NAME_INDEX = _build_name_index(root)
+        _NAME_INDEX_ROOT = root
+    return _NAME_INDEX
+
+
+def resolve_ref(conn, ref: str) -> Path | None:
+    """把正文里的图片引用解析成磁盘路径（只解析图片，永不返回别的文件）。
+
+    接受两种写法，都按 Obsidian 的规则：
+    - vault 相对路径：`00 Attachment/a.png`、`./a.png`；
+    - 裸文件名：`Pasted image 20260606151551.png`（全库按名找）。
+    解析结果必须仍在 vault 内 —— 越界、非图片、不存在一律 None（按 404 处理）。
+    """
+    ref = (ref or "").strip().strip('"').strip("'").replace("\\", "/")
+    while ref.startswith("./"):
+        ref = ref[2:]
+    ref = ref.lstrip("/")
+    if not ref or ref.startswith("#"):
+        return None
+    try:
+        root = vault.vault_root(conn).resolve()
+    except (KeyError, OSError):
+        return None
+    if not root.is_dir():
+        return None
+
+    def _ok(p: Path) -> Path | None:
+        try:
+            real = p.resolve()
+        except OSError:
+            return None
+        if not real.is_file() or real.suffix.lower() not in IMAGE_SUFFIXES:
+            return None
+        return real if real.is_relative_to(root) else None
+
+    direct = _ok(root / ref)
+    if direct is not None:
+        return direct
+
+    name = ref.rsplit("/", 1)[-1].lower()
+    if not name:
+        return None
+    hit = _name_index(root).get(name)
+    if hit is not None:
+        found = _ok(hit)
+        if found is not None:
+            return found
+    # 可能是刚拖进来的图：重建一次索引再试，避免要重启服务才看得到
+    hit = _name_index(root, refresh=True).get(name)
+    return _ok(hit) if hit is not None else None
 
 
 def _alt_of(orig_name: str) -> str:
