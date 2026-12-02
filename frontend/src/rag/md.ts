@@ -109,7 +109,97 @@ function restoreMath(html: string, math: string[]): string {
   return html.replace(MATH_TOKEN_RE, (m, i) => math[Number(i)] ?? m)
 }
 
+/* ---------------- 任务清单复选框 ---------------- */
+
+/**
+ * GFM 任务清单（`- [ ]` / `- [x]`）由 marked 渲染成
+ * `<input type="checkbox" disabled [checked]>`。
+ *
+ * 但 `<input>` 原先列在 FORBID_TAGS 里（防止 LLM 输出/笔记正文里混进钓鱼表单），
+ * 结果整个标签被消毒器削掉，只剩后半截文字，清单看起来"根本不起作用"。
+ *
+ * 这里只放行「禁用的复选框」：其余 input 一律删掉；属性全部清空后按白名单重建，
+ * 避免 value / formaction / autofocus / name 之类的属性跟着混进来。
+ * 一次性注册，页面切来切去不会重复挂 hook。
+ */
+let checkboxHookBound = false
+function bindCheckboxHook() {
+  if (checkboxHookBound) return
+  checkboxHookBound = true
+
+  DOMPurify.addHook('uponSanitizeElement', (node, data) => {
+    if (data.tagName !== 'input') return
+    const el = node as Element
+    const type = (el.getAttribute('type') ?? '').toLowerCase()
+    // 不是复选框的 input（text/password/file/image...）直接摘掉，防止伪表单
+    if (type !== 'checkbox') el.parentNode?.removeChild(el)
+  })
+
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    // 任务项所在的 <li> 打个标：去掉原生圆点（有复选框就不该再有个 bullet），
+    // 同时给视图层一个稳定的点击目标（预览里点整行即可切换勾选）
+    if (node.nodeName === 'LI') {
+      const first = node.firstElementChild
+      if (first?.nodeName === 'INPUT' && (first as HTMLInputElement).type === 'checkbox') {
+        node.classList.add('task-item')
+      }
+      return
+    }
+    if (node.nodeName !== 'INPUT') return
+    const el = node as HTMLInputElement
+    const checked = el.hasAttribute('checked')
+    for (const attr of Array.from(el.attributes)) el.removeAttribute(attr.name)
+    el.setAttribute('type', 'checkbox')
+    // 不用 disabled：Chrome 会把 disabled 的勾选框画成灰色，看着像「点不了」。
+    // 改成不进入 Tab 序列 + CSS pointer-events:none（见 main.css），
+    // 点击由所在的 li 接管、回写原文，视觉状态始终和正文一致。
+    el.setAttribute('tabindex', '-1')
+    if (checked) el.setAttribute('checked', '')
+  })
+}
+
 const ATTACH_NAME_RE = /^[0-9a-f]{16}\.(?:png|jpg|webp|gif)$/i
+
+/**
+ * 任务行：`- [ ]` / `* [x]` / `1. [X]`，缩进、引用前缀（`> - [x]`）和任意列表符都认。
+ * 分组：[1] 到方括号为止的前缀、[2] 方括号里的字符、[3] 右括号。
+ */
+const TASK_LINE_RE = /^([ \t]*(?:>[ \t]*)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\])/
+
+/**
+ * 把第 index 个任务行的 `[ ]` / `[x]` 翻个个儿，返回新文本（找不到返回 null）。
+ *
+ * 渲染时 `[x]` 标记会被 marked 吃掉，从 DOM 反推不出源码位置，只能按「出现顺序」对位：
+ * 页面上第 N 个复选框 = 源码里第 N 个任务行。扫的时候跳过代码围栏，
+ * 免得 ```` ``` ```` 里的示例行被误当成任务项、把后面全部顶错位。
+ */
+export function toggleTaskLine(text: string, index: number): string | null {
+  const lines = text.split('\n')
+  let fence: string | null = null
+  let n = 0
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    const f = line.match(/^\s*(```+|~~~+)/)
+    if (fence) {
+      if (f && line.trim().startsWith(fence)) fence = null
+      continue
+    }
+    if (f) {
+      fence = f[1]
+      continue
+    }
+    const m = line.match(TASK_LINE_RE)
+    if (!m) continue
+    if (n === index) {
+      const flipped = m[2] === ' ' ? 'x' : ' '
+      lines[i] = line.slice(0, m[1].length) + flipped + line.slice(m[1].length + 1)
+      return lines.join('\n')
+    }
+    n += 1
+  }
+  return null
+}
 
 /**
  * 把正文里的本地图片地址换成同源接口地址。
@@ -136,11 +226,13 @@ function rewriteLocalImages(html: string): string {
 
 export function renderMarkdown(text: string): string {
   if (!text) return ''
+  bindCheckboxHook()
   const { text: stashed, math } = extractMath(text)
   const html = marked.parse(stashed, { async: false })
   const safe = DOMPurify.sanitize(rewriteLocalImages(html), {
-    FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input'],
-    ADD_ATTR: ['target'],
+    // 注意：input 不能整类禁掉，否则任务清单复选框会被削成空白（见 bindCheckboxHook）
+    FORBID_TAGS: ['style', 'script', 'iframe', 'form'],
+    ADD_ATTR: ['target', 'checked', 'disabled'],
   })
   // 消毒之后再拼按钮与公式：这两块结构都由本地代码生成，不经过第三方内容
   return decorateCodeBlocks(restoreMath(safe, math))

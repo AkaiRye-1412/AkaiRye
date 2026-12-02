@@ -670,3 +670,10 @@ a { color: inherit; text-decoration: none; }
 .th-collapse:hover { background: #eef4fb; color: var(--blue); }
 .th-collapse:active { background: #e4eefb; }
 .th-collapse:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+
+/* ---- Markdown 任务清单（li.task-item 由 rag/md.ts 的消毒钩子打标）----
+   任务项已经有一个复选框，再叠一个原生圆点就成了「• ☑ 文字」，多余。
+   复选框本身不接鼠标（pointer-events:none），点击交给整行 li：
+   笔记预览据此回写原文的 [ ] / [x]，只读场景（RAG 回答）就什么都不发生。 */
+.md li.task-item { list-style: none; }
+.md li.task-item > input[type='checkbox'] { pointer-events: none; cursor: default; }

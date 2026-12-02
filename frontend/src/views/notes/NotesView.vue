@@ -3,7 +3,8 @@
  * M2 售后笔记（FR-NOTE-01~11 / FR-PROJ-02）：
  *
  * 列表（默认）：卡片表格 + 客户分组 + 全部/进行中/已归档 + 关键词搜索（标题/客户/标签/摘要）
- * 编辑器（?path=）：头部字段卡 + 编辑/分栏/预览 + 自动保存 + 冲突三选 + 归档 + 索引状态
+ * 编辑器（?path=）：头部字段卡 + 单栏即时渲染（写什么长什么样，同草稿箱）+ 自动保存
+ *                  + 冲突三选 + 归档 + 索引状态；需要改 YAML 时可切「源码」
  *
  * 口径（v2，兼容真实 vault）：
  * - 项目笔记：frontmatter 有 project / start_date（name/project/status/start_date/updated）；
@@ -20,11 +21,11 @@ import { useConfigStore } from '@/stores/config'
 import { useRagStore } from '@/stores/rag'
 import { useShortcutsStore } from '@/stores/shortcuts'
 import { useUiStore } from '@/stores/ui'
-import { renderMarkdown } from '@/rag/md'
 import { copyText } from '@/utils/clipboard'
 import { imageFilesFrom, uploadImages } from '@/utils/image'
 import { matchesCombo } from '@/utils/shortcuts'
 import Icon from '@/components/Icon.vue'
+import LiveMarkdown from '@/components/LiveMarkdown.vue'
 
 interface NoteRow {
   path: string
@@ -208,13 +209,19 @@ const saveState = ref<'saved' | 'dirty' | 'saving' | 'conflict'>('saved')
 const savedAt = ref('')
 const loadingNote = ref(false)
 const editorEl = ref<HTMLTextAreaElement | null>(null)
+/** 即时渲染纸面（和草稿箱同一个组件） */
+const liveEl = ref<InstanceType<typeof LiveMarkdown> | null>(null)
+const editorAreaEl = ref<HTMLElement | null>(null)
 
-/* 右栏内容区：预览（默认，只读渲染）/ 编辑（Markdown 原文）—— 记住上次选择 */
+/*
+ * 右栏内容区只有两种呈现：
+ * - live（默认）：单栏即时渲染，写什么就长什么样（LiveMarkdown，和草稿箱同一套）；
+ * - source：Markdown 原文，用于改 frontmatter / 表格这类不适合块编辑的场合。
+ * 老版本存的 'preview' / 'edit' 直接忽略（都落到 live），别让升级后第一次打开是源码。
+ */
 const RIGHT_MODE_KEY = 'akairy.notes.rightMode'
-const rightMode = ref<'preview' | 'edit'>(
-  localStorage.getItem(RIGHT_MODE_KEY) === 'edit' ? 'edit' : 'preview',
-)
-function setRightMode(m: 'preview' | 'edit') {
+const rightMode = ref<'live' | 'source'>(localStorage.getItem(RIGHT_MODE_KEY) === 'source' ? 'source' : 'live')
+function setRightMode(m: 'live' | 'source') {
   rightMode.value = m
   try {
     localStorage.setItem(RIGHT_MODE_KEY, m)
@@ -286,7 +293,23 @@ function stripFrontmatter(text: string): string {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n?/, '')
 }
 
-const previewHtml = computed(() => renderMarkdown(stripFrontmatter(content.value)))
+/**
+ * 正文（不含 frontmatter）：纸面只负责这一段。
+ * 头部字段由上方卡片维护，YAML 不参与渲染；写回时原样拼回最前面。
+ */
+const body = computed({
+  get: () => stripFrontmatter(content.value),
+  set: (v: string) => {
+    const cur = content.value
+    const rest = stripFrontmatter(cur)
+    content.value = cur.slice(0, cur.length - rest.length) + v
+  },
+})
+
+function onLiveInput(v: string) {
+  body.value = v
+  onEdit()
+}
 
 const wordCount = computed(() => {
   const chars = content.value.replace(/\s/g, '').length
@@ -344,7 +367,7 @@ async function openNote(path: string) {
     })
     if (route.query.path !== path) router.replace({ path: '/notes', query: { path } })
     await nextTick()
-    if (rightMode.value === 'edit') editorEl.value?.focus()
+    if (rightMode.value === 'source') editorEl.value?.focus()
   } catch (e) {
     ui.toast('error', `打开笔记失败：${(e as Error).message}`)
   } finally {
@@ -459,7 +482,8 @@ function onPaste(ev: ClipboardEvent) {
 }
 
 function onDrop(ev: DragEvent) {
-  if (rightMode.value !== 'edit') return
+  // 纸面（live）由 LiveMarkdown 自己收图片并上传；这里只管源码态 textarea
+  if (rightMode.value !== 'source') return
   const files = imageFilesFrom(ev.dataTransfer)
   if (!files.length) return
   ev.preventDefault()
@@ -558,18 +582,15 @@ async function confirmDelete() {
 function insertToday() {
   const tpl = `## ${todayStr()} 新问题标题\n**现象**：\n\n**排查**：\n\n**处理**：\n\n**结果**：\n\n**待跟进**：\n`
   // 追加到笔记末尾：新小节写在最下方，不打乱已有「现象→配置→排查」的叙述顺序
-  const body = content.value.replace(/\s+$/, '')
-  const next = body ? `${body}\n\n${tpl}` : tpl
-  content.value = next
+  const cur = body.value.replace(/\s+$/, '')
+  body.value = cur ? `${cur}\n\n${tpl}` : tpl
   onEdit()
-  setRightMode('edit')
+  if (rightMode.value !== 'live') setRightMode('live')
   void nextTick(() => {
-    const el = editorEl.value
-    if (!el) return
-    el.focus()
-    const start = next.length - tpl.length + 3 + todayStr().length + 1
-    el.setSelectionRange(start, start + '新问题标题'.length)
-    el.scrollTop = el.scrollHeight
+    // 纸面按文本定位：模板里的占位标题写成什么样，光标就落到那一行并选中它
+    if (liveEl.value?.focusText('新问题标题')) return
+    const scroller = editorAreaEl.value?.querySelector('.live-md') as HTMLElement | null
+    if (scroller) scroller.scrollTop = scroller.scrollHeight
   })
   ui.toast('success', '已在末尾插入今日小节模板')
 }
@@ -589,24 +610,6 @@ async function reindex() {
 async function copyPath() {
   const ok = await copyText(selectedPath.value)
   ui.toast(ok ? 'success' : 'warn', ok ? '路径已复制' : '复制失败，请手动选择路径')
-}
-
-/** 预览区代码块复制（renderMarkdown 生成的是纯按钮，靠事件委托接管）。 */
-async function onPreviewClick(ev: MouseEvent) {
-  const btn = (ev.target as HTMLElement).closest('.code-copy') as HTMLElement | null
-  if (!btn) return
-  const code = btn.closest('.code-wrap')?.querySelector('pre')?.textContent ?? ''
-  const ok = await copyText(code.replace(/\n$/, ''))
-  btn.classList.toggle('done', ok)
-  const label = btn.querySelector('span')
-  if (label) {
-    const old = label.textContent
-    label.textContent = ok ? '已复制' : '复制失败'
-    window.setTimeout(() => {
-      btn.classList.remove('done')
-      label.textContent = old || '复制'
-    }, 1600)
-  }
 }
 
 /* ---------------- 冲突三选（FR-NOTE-05） ---------------- */
@@ -1098,10 +1101,10 @@ onUnmounted(() => {
 
       <section class="card editor-card">
         <div class="editor-toolbar">
-          <span class="editor-mode">{{ rightMode === 'edit' ? 'Markdown 原文' : '只读渲染' }}</span>
+          <span class="editor-mode">{{ rightMode === 'source' ? 'Markdown 原文' : '即时渲染' }}</span>
           <div class="pane-switch" title="右栏呈现方式">
-            <button :class="{ active: rightMode === 'preview' }" @click="setRightMode('preview')">预览</button>
-            <button :class="{ active: rightMode === 'edit' }" @click="setRightMode('edit')">编辑</button>
+            <button :class="{ active: rightMode === 'live' }" @click="setRightMode('live')">实时</button>
+            <button :class="{ active: rightMode === 'source' }" @click="setRightMode('source')">源码</button>
           </div>
           <div class="editor-tools">
             <button class="btn ghost sm" @click="insertToday">
@@ -1114,16 +1117,19 @@ onUnmounted(() => {
           <div class="editor-meta">{{ wordCount }}</div>
         </div>
         <div
+          ref="editorAreaEl"
           class="editor-area"
-          :class="rightMode === 'edit' ? 'mode-edit' : 'mode-preview'"
+          :class="rightMode === 'source' ? 'mode-source' : 'mode-live'"
           @dragover.prevent
           @drop="onDrop"
         >
-          <div
-            v-if="rightMode === 'preview'"
-            class="editor-preview md"
-            @click="onPreviewClick"
-            v-html="previewHtml"
+          <LiveMarkdown
+            v-if="rightMode === 'live'"
+            ref="liveEl"
+            :model-value="body"
+            placeholder="直接写就行：标题、列表、待办、表格都能即时显示，停笔自动保存…"
+            @update:model-value="onLiveInput"
+            @save="scheduleSaveNow"
           />
           <textarea
             v-else
@@ -1617,6 +1623,16 @@ onUnmounted(() => {
 }
 .editor-input::selection { background: #d8e9fb; }
 .editor-preview { flex: 1; min-height: 0; overflow: auto; padding: 16px 22px 30px; font-size: 13px; }
+/* 实时纸面（LiveMarkdown 组件）：它自带的边框/白底是给草稿箱浮层准备的，
+   塞进这张卡片里会变成「卡中卡」，这里把外层装饰抹掉，只留纸内留白。 */
+.editor-area :deep(.live-md) {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 12px 20px 40px;
+}
+.editor-area :deep(.live-md:focus-within) { box-shadow: none; }
 .editor-foot {
   display: flex;
   align-items: center;
@@ -1652,6 +1668,18 @@ onUnmounted(() => {
 .md :deep(ul),
 .md :deep(ol) { margin: 6px 0; padding-left: 20px; line-height: 1.85; color: var(--ink-2); }
 .md :deep(li) { margin: 2px 0; }
+/* 任务清单复选框（renderMarkdown 只放行 disabled checkbox，见 rag/md.ts） */
+.md :deep(li > input[type='checkbox']) {
+  width: 13px;
+  height: 13px;
+  margin: 0 6px 0 0;
+  vertical-align: -1.5px;
+  accent-color: var(--blue);
+  cursor: default;
+}
+/* 整行可点：预览里点一下就地勾选/取消，回写原文后自动保存 */
+.md :deep(li.task-item) { cursor: pointer; }
+.md :deep(li.task-item:hover) { color: var(--ink); }
 .md :deep(strong) { color: var(--ink); font-weight: 600; }
 .md :deep(a) { color: var(--blue-ink); }
 .md :deep(blockquote) {

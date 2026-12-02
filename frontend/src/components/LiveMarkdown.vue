@@ -11,7 +11,7 @@
  * 渲染复用 rag/md 的 marked + DOMPurify + KaTeX 管线，和笔记预览同一套口径。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { renderMarkdown } from '@/rag/md'
+import { renderMarkdown, toggleTaskLine } from '@/rag/md'
 import { useShortcutsStore } from '@/stores/shortcuts'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
@@ -34,6 +34,8 @@ const ui = useUiStore()
 interface Block {
   id: number
   text: string
+  /** 与上一块之间原本是否有空行：保存时按原样拼回，不擅自往别人的 .md 里塞空行 */
+  gap: boolean
 }
 
 let seq = 0
@@ -45,6 +47,8 @@ const wrapEl = ref<HTMLElement | null>(null)
 let lastEmitted = ''
 /** 进入某块编辑时光标应落在的位置 */
 let pendingCaret = -1
+/** 进块后要顺手选中的字数（外部按文本定位时用，0 = 只放光标） */
+let pendingSelect = 0
 
 /** 渲染结果按原文缓存：改一段只重算那一段，长草稿也不卡 */
 const htmlCache = new Map<string, string>()
@@ -63,49 +67,73 @@ const rendered = computed(() =>
 )
 const isEmpty = computed(() => !blocks.value.some((b) => b.text.trim()))
 
-/** 按空行切块；``` / ~~~ 围栏内的空行不切，保证代码块完整。 */
-function splitBlocks(src: string): string[] {
-  if (!src.trim()) return ['']
-  const out: string[] = []
+/**
+ * 切块：空行断块；``` / ~~~ 围栏内的空行不切，保证代码块完整。
+ * 另外**标题行也断块**——售后笔记经常「## 小节」紧跟着上一段、中间不留空行，
+ * 只按空行切会把整篇正文并成一大块，点进去就是一大片源码，等于没做即时渲染。
+ * gap 记录断点原本有没有空行，写回时才能保持原文件的排版习惯。
+ */
+function splitBlocks(src: string): { text: string; gap: boolean }[] {
+  if (!src.trim()) return [{ text: '', gap: false }]
+  const out: { text: string; gap: boolean }[] = []
   let cur: string[] = []
   let fence: string | null = null
+  /** 当前块开头原本是否带空行 */
+  let gap = false
+  /** 上一行是不是空行（用来判断「空行断块」） */
+  let afterBlank = false
+
+  const flush = () => {
+    if (!cur.length) return
+    out.push({ text: cur.join('\n'), gap })
+    cur = []
+    gap = false
+  }
 
   for (const line of src.split('\n')) {
     const m = line.match(/^\s*(```+|~~~+)/)
     if (fence) {
       cur.push(line)
       if (m && line.trim().startsWith(fence)) fence = null
+      afterBlank = false
       continue
     }
     if (m) {
       fence = m[1]
       cur.push(line)
+      afterBlank = false
       continue
     }
     if (line.trim() === '') {
-      if (cur.length) {
-        out.push(cur.join('\n'))
-        cur = []
-      }
-    } else {
-      cur.push(line)
+      flush()
+      afterBlank = true
+      continue
     }
+    // 标题断块：紧贴上一段时也另起，便于单独点开这一节
+    if (cur.length && !afterBlank && /^#{1,6}\s/.test(line)) flush()
+    if (!cur.length) gap = afterBlank
+    cur.push(line)
+    afterBlank = false
   }
-  if (cur.length) out.push(cur.join('\n'))
-  return out.length ? out : ['']
+  flush()
+  return out.length ? out : [{ text: '', gap: false }]
 }
 
 function parse(src: string) {
   const list = splitBlocks(src)
-  blocks.value = list.map((text) => ({ id: ++seq, text }))
+  blocks.value = list.map((b) => ({ id: ++seq, text: b.text, gap: b.gap }))
 }
 
-/** 落盘串：空块不入盘，块之间用一个空行分隔。 */
+/** 落盘串：空块不入盘，块之间按原本的空行情况拼接。 */
 function serialize(): string {
-  return blocks.value
-    .map((b) => b.text.replace(/\s+$/, ''))
-    .filter((t) => t.trim() !== '')
-    .join('\n\n')
+  let out = ''
+  for (const b of blocks.value) {
+    const t = b.text.replace(/\s+$/, '')
+    if (!t.trim()) continue
+    if (out) out += b.gap ? '\n\n' : '\n'
+    out += t
+  }
+  return out
 }
 
 function emitValue() {
@@ -143,9 +171,12 @@ function focusInput() {
   if (!ta) return
   ta.focus()
   const pos = pendingCaret < 0 ? ta.value.length : Math.min(pendingCaret, ta.value.length)
-  ta.setSelectionRange(pos, pos)
+  const end = pendingSelect > 0 ? Math.min(pos + pendingSelect, ta.value.length) : pos
+  ta.setSelectionRange(pos, end)
   pendingCaret = -1
+  pendingSelect = 0
   autosize(ta)
+  ta.scrollIntoView({ block: 'nearest' })
 }
 
 async function enterEdit(i: number, caret = -1) {
@@ -196,6 +227,25 @@ function caretByPoint(block: Block, el: HTMLElement, x: number, y: number): numb
 
 async function onRenderClick(ev: MouseEvent, i: number) {
   const target = ev.target as HTMLElement
+
+  // 任务清单：点整行就地勾选/取消（复选框本身 pointer-events:none，见 main.css）
+  const taskItem = target.closest('li.task-item') as HTMLElement | null
+  if (taskItem) {
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed && sel.toString().trim()) {
+      // 正在选字，别误勾；但这一下也不该跳进源码态，直接吞掉
+      ev.preventDefault()
+      return
+    }
+    const el = ev.currentTarget as HTMLElement
+    const idx = Array.from(el.querySelectorAll('li.task-item')).indexOf(taskItem)
+    const next = idx >= 0 ? toggleTaskLine(blocks.value[i].text, idx) : null
+    if (next !== null) {
+      blocks.value[i].text = next
+      emitValue()
+      return
+    }
+  }
 
   // 代码块「复制」按钮
   const copyBtn = target.closest('.code-copy') as HTMLElement | null
@@ -250,7 +300,7 @@ function onBlur() {
 }
 
 async function insertAfter(i: number, text: string) {
-  const nb: Block = { id: ++seq, text }
+  const nb: Block = { id: ++seq, text, gap: true }
   blocks.value.splice(i + 1, 0, nb)
   editingId.value = nb.id
   pendingCaret = 0
@@ -408,7 +458,7 @@ async function attachImages(blockId: number | null, files: File[], pos: number) 
       if (last && !last.text.trim()) {
         block = last
       } else {
-        block = { id: ++seq, text: '' }
+        block = { id: ++seq, text: '', gap: true }
         blocks.value.push(block)
       }
       caret = 0
@@ -482,7 +532,22 @@ function focus() {
   void insertAfter(last, '')
 }
 
-defineExpose({ focus })
+/**
+ * 供父组件调用：把光标落到包含 needle 的那一块，并选中 needle 本身。
+ * 用于「插入模板后直接改标题」这类场景——纸面没有行号概念，只能按文本找。
+ * 返回是否找到（找不到时调用方可以自己兜底，比如滚到底部）。
+ */
+function focusText(needle: string): boolean {
+  if (!needle) return false
+  const i = blocks.value.findIndex((b) => b.text.includes(needle))
+  if (i < 0) return false
+  const at = blocks.value[i].text.indexOf(needle)
+  pendingSelect = needle.length
+  void enterEdit(i, at)
+  return true
+}
+
+defineExpose({ focus, focusText })
 </script>
 
 <template>
@@ -676,7 +741,16 @@ defineExpose({ focus })
   margin: 1px 0;
 }
 .blk-render :deep(li > input[type='checkbox']) {
-  margin-right: 5px;
+  width: 13px;
+  height: 13px;
+  margin: 0 6px 0 0;
+  vertical-align: -1.5px;
+  accent-color: var(--blue);
+  cursor: default;
+}
+/* 点整行就能勾上/取消（不用先落到源码态） */
+.blk-render :deep(li.task-item) {
+  cursor: pointer;
 }
 .blk-render :deep(strong) {
   color: var(--ink);

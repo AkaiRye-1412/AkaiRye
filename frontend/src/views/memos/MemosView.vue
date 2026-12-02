@@ -14,11 +14,11 @@ import { eventsSocket, memosApi, notesApi } from '@/api'
 import { ApiError } from '@/api/http'
 import { useUiStore } from '@/stores/ui'
 import { useShortcutsStore } from '@/stores/shortcuts'
-import { renderMarkdown } from '@/rag/md'
 import { copyText } from '@/utils/clipboard'
 import { matchesCombo } from '@/utils/shortcuts'
 import Icon from '@/components/Icon.vue'
 import MemoCreateModal from '@/components/MemoCreateModal.vue'
+import LiveMarkdown from '@/components/LiveMarkdown.vue'
 
 interface MemoRow {
   path: string
@@ -175,6 +175,8 @@ const saveState = ref<'saved' | 'dirty' | 'saving' | 'conflict'>('saved')
 const savedAt = ref('')
 const loadingNote = ref(false)
 const editorEl = ref<HTMLTextAreaElement | null>(null)
+/** 即时渲染纸面（同草稿箱组件） */
+const liveEl = ref<InstanceType<typeof LiveMarkdown> | null>(null)
 
 /** 「笔记信息」里可编辑的两项（写回 frontmatter） */
 const titleDraft = ref('')
@@ -183,11 +185,13 @@ const tagInput = ref('')
 /** 打开时的标题：用于判断正文首个 H1 是否就是「标题」，需要跟着改 */
 const baseTitle = ref('')
 
+/*
+ * 右栏：live（默认，单栏即时渲染）/ source（Markdown 原文）。
+ * 老版本存的 'preview' / 'edit' 直接忽略（都落到 live），升级后默认就是实时。
+ */
 const RIGHT_MODE_KEY = 'akairy.memos.rightMode'
-const rightMode = ref<'preview' | 'edit'>(
-  localStorage.getItem(RIGHT_MODE_KEY) === 'edit' ? 'edit' : 'preview',
-)
-function setRightMode(m: 'preview' | 'edit') {
+const rightMode = ref<'live' | 'source'>(localStorage.getItem(RIGHT_MODE_KEY) === 'source' ? 'source' : 'live')
+function setRightMode(m: 'live' | 'source') {
   rightMode.value = m
   try {
     localStorage.setItem(RIGHT_MODE_KEY, m)
@@ -197,7 +201,12 @@ function setRightMode(m: 'preview' | 'edit') {
 }
 
 const selected = computed(() => memos.value.find((m) => m.path === selectedPath.value) || null)
-const previewHtml = computed(() => renderMarkdown(body.value))
+
+function onLiveInput(v: string) {
+  body.value = v
+  onEdit()
+}
+
 const wordCount = computed(() => {
   const chars = body.value.replace(/\s/g, '').length
   const lines = body.value.split('\n').length
@@ -368,7 +377,7 @@ async function openMemo(path: string) {
     applyDetail(info)
     if (route.query.path !== path) router.replace({ path: '/memos', query: { path } })
     await nextTick()
-    if (rightMode.value === 'edit') editorEl.value?.focus()
+    if (rightMode.value === 'source') editorEl.value?.focus()
   } catch (e) {
     ui.toast('error', `打开个人笔记失败：${(e as Error).message}`)
   } finally {
@@ -511,24 +520,6 @@ async function removeMemo(path: string) {
 async function copyPath() {
   const ok = await copyText(selectedPath.value)
   ui.toast(ok ? 'success' : 'warn', ok ? '路径已复制' : '复制失败，请手动选择路径')
-}
-
-/** 预览区代码块复制（renderMarkdown 生成的是纯按钮，靠事件委托接管）。 */
-async function onPreviewClick(ev: MouseEvent) {
-  const btn = (ev.target as HTMLElement).closest('.code-copy') as HTMLElement | null
-  if (!btn) return
-  const code = btn.closest('.code-wrap')?.querySelector('pre')?.textContent ?? ''
-  const ok = await copyText(code.replace(/\n$/, ''))
-  btn.classList.toggle('done', ok)
-  const label = btn.querySelector('span')
-  if (label) {
-    const old = label.textContent
-    label.textContent = ok ? '已复制' : '复制失败'
-    window.setTimeout(() => {
-      btn.classList.remove('done')
-      label.textContent = old || '复制'
-    }, 1600)
-  }
 }
 
 /* ---------------- 路由 / 外部变化 ---------------- */
@@ -793,19 +784,21 @@ onUnmounted(() => {
 
         <section class="card editor-card">
           <div class="editor-toolbar">
-            <span class="editor-mode">{{ rightMode === 'edit' ? 'Markdown 原文' : '只读渲染' }}</span>
+            <span class="editor-mode">{{ rightMode === 'source' ? 'Markdown 原文' : '即时渲染' }}</span>
             <div class="pane-switch" title="右栏呈现方式">
-              <button :class="{ active: rightMode === 'preview' }" @click="setRightMode('preview')">预览</button>
-              <button :class="{ active: rightMode === 'edit' }" @click="setRightMode('edit')">编辑</button>
+              <button :class="{ active: rightMode === 'live' }" @click="setRightMode('live')">实时</button>
+              <button :class="{ active: rightMode === 'source' }" @click="setRightMode('source')">源码</button>
             </div>
             <div class="editor-meta">{{ wordCount }}</div>
           </div>
-          <div class="editor-area" :class="rightMode === 'edit' ? 'mode-edit' : 'mode-preview'">
-            <div
-              v-if="rightMode === 'preview'"
-              class="editor-preview md"
-              @click="onPreviewClick"
-              v-html="previewHtml"
+          <div class="editor-area" :class="rightMode === 'source' ? 'mode-source' : 'mode-live'">
+            <LiveMarkdown
+              v-if="rightMode === 'live'"
+              ref="liveEl"
+              :model-value="body"
+              placeholder="直接写就行：标题、列表、待办、引用都能即时显示，停笔自动保存…"
+              @update:model-value="onLiveInput"
+              @save="scheduleSaveNow"
             />
             <textarea
               v-else
@@ -1181,7 +1174,16 @@ onUnmounted(() => {
 .pane-switch button.active { background: #eef4fb; color: #2f6fb3; }
 .pane-switch button:not(.active):hover { background: #f6f5f1; color: #3a3f47; }
 
-.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; }
+.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; position: relative; }
+/* 实时纸面（LiveMarkdown）：抹掉组件自带的边框/白底，避免卡片里再套一层框 */
+.editor-area :deep(.live-md) {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 12px 20px 40px;
+}
+.editor-area :deep(.live-md:focus-within) { box-shadow: none; }
 .editor-input {
   flex: 1;
   width: 100%;
