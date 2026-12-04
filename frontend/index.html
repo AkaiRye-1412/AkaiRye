@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AkaiRye 售后工作台</title>
+    <script>
+      // 首屏防闪白：CSS 加载前就把主题写到 <html>，否则深色用户会先看到一帧白底
+      try {
+        var q = new URLSearchParams(location.search).get('theme');
+        var t = q === 'dark' || q === 'light' ? q : localStorage.getItem('akai.theme');
+        if (t === 'dark') {
+          document.documentElement.dataset.theme = 'dark';
+          document.documentElement.style.colorScheme = 'dark';
+        }
+      } catch (e) {}
+    </script>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236250d6'/%3E%3Cpath d='M11 21l10-10M11 11l4 4M17 17l4 4' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E"

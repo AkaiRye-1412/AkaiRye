@@ -12,6 +12,7 @@ import { useConfigStore } from '@/stores/config'
 import { useDraftsStore } from '@/stores/drafts'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
 import { useShortcutsStore } from '@/stores/shortcuts'
+import { useThemeStore } from '@/stores/theme'
 import { useUiStore } from '@/stores/ui'
 import { matchesCombo } from '@/utils/shortcuts'
 import Icon from '@/components/Icon.vue'
@@ -26,6 +27,7 @@ const configStore = useConfigStore()
 const rag = useRagStore()
 const drafts = useDraftsStore()
 const shortcuts = useShortcutsStore()
+const theme = useThemeStore()
 const ui = useUiStore()
 const shortcutOpen = ref(false)
 
@@ -296,15 +298,12 @@ watch(
       <div class="sidebar-foot">
         <div class="side-links">
           <button
-            class="side-link"
-            @click="
-              ui.toast(
-                'info',
-                '笔记切块内容会发送至 embedding 厂商，问答命中片段会发送至 LLM 厂商（已确认的数据外传边界）',
-              )
-            "
+            class="side-link side-theme"
+            :title="theme.mode === 'dark' ? '切回浅色主题' : '切换到深色主题'"
+            @click="theme.toggle()"
           >
-            数据外传说明
+            <Icon :name="theme.mode === 'dark' ? 'sun' : 'moon'" :size="13" />
+            <span>{{ theme.mode === 'dark' ? '浅色' : '深色' }}</span>
           </button>
           <button class="side-link" @click="shortcutOpen = true">快捷键</button>
         </div>

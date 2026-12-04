@@ -1003,7 +1003,7 @@ onUnmounted(() => {
   padding: 12px 14px;
   border: 1px dashed var(--line);
   border-radius: 9px;
-  background: #fbfaf6;
+  background: var(--surface);
   color: var(--muted);
 }
 .pdf-hint > svg { color: var(--blue); opacity: 0.65; flex: none; }
@@ -1076,7 +1076,7 @@ onUnmounted(() => {
   padding: 6px 18px 6px;
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
-  background: #faf9f6;
+  background: var(--surface);
   font-size: 10px;
   letter-spacing: 0.3px;
   color: var(--muted);
@@ -1094,7 +1094,7 @@ onUnmounted(() => {
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: #fff;
+  background: var(--card);
   font-size: 0;
   color: var(--muted);
   cursor: pointer;
@@ -1122,15 +1122,15 @@ onUnmounted(() => {
   width: 100%;
   padding: 7px 18px 5px;
   border: 0;
-  border-bottom: 1px solid #eff5fd;
-  background: #f4f8fe;
+  border-bottom: 1px solid var(--blue-soft);
+  background: var(--blue-soft);
   font-size: 10.5px;
   font-weight: 600;
   color: var(--blue-ink);
   text-align: left;
   cursor: pointer;
 }
-.pdf-group:hover { background: #eef5fe; }
+.pdf-group:hover { background: var(--blue-soft); }
 .pdf-group svg { color: var(--blue); opacity: 0.72; flex: none; }
 .pdf-group em {
   font-style: normal;
@@ -1148,9 +1148,9 @@ onUnmounted(() => {
   gap: 10px;
   align-items: center;
   padding: 8px 18px;
-  border-bottom: 1px solid #f6f4ef;
+  border-bottom: 1px solid var(--line-soft);
 }
-.pdf-row:hover { background: #fbfaf7; }
+.pdf-row:hover { background: var(--surface); }
 .pdf-row.off { opacity: 0.62; }
 
 /* ---- 双列：行变可点导航，操作按钮收进右栏 ---- */
@@ -1220,7 +1220,7 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pr-err { color: #b4483f; }
+.pr-err { color: var(--red); }
 .pr-status { text-align: center; }
 .pdf-badge {
   display: inline-flex;
@@ -1236,7 +1236,7 @@ onUnmounted(() => {
 .pdf-badge.ok { background: var(--green-soft); color: var(--green-ink); border-color: var(--green-line); }
 .pdf-badge.warn { background: var(--amber-soft); color: var(--amber-ink); border-color: var(--amber-line); }
 .pdf-badge.bad { background: var(--red-soft); color: var(--red); border-color: var(--red-line); }
-.pdf-badge.muted { background: #f4f4f1; color: var(--muted); border-color: var(--line-soft); }
+.pdf-badge.muted { background: var(--surface); color: var(--muted); border-color: var(--line-soft); }
 .pr-chunks {
   text-align: center;
   font-size: 11px;
@@ -1252,7 +1252,7 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: 6px;
   background: none;
-  color: #b9b5ab;
+  color: var(--muted-2);
   cursor: pointer;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
@@ -1273,7 +1273,7 @@ onUnmounted(() => {
 .pdf-empty svg { opacity: 0.4; }
 .pdf-empty p { margin: 0; }
 
-.pdf-error { display: flex; align-items: center; gap: 6px; padding: 8px 18px; font-size: 11px; color: #b4483f; }
+.pdf-error { display: flex; align-items: center; gap: 6px; padding: 8px 18px; font-size: 11px; color: var(--red); }
 
 .card-foot { position: relative; }
 .pdf-root {
@@ -1282,7 +1282,7 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #b6b2a8;
+  color: var(--muted-2);
   font-size: 9.5px;
 }
 
@@ -1315,7 +1315,7 @@ onUnmounted(() => {
   gap: 8px;
   padding: 9px 12px;
   border-bottom: 1px solid var(--line-soft);
-  background: #fbfaf7;
+  background: var(--surface);
 }
 .pv-head strong {
   font-size: 12.5px;
@@ -1327,7 +1327,7 @@ onUnmounted(() => {
 .pv-page { margin-left: auto; font-size: 10.5px; color: var(--muted); }
 .pv-close {
   border: 1px solid var(--line);
-  background: #fff;
+  background: var(--card);
   border-radius: 6px;
   width: 24px;
   height: 24px;
@@ -1359,7 +1359,7 @@ onUnmounted(() => {
   padding: 9px 11px;
   flex: none;
   border-bottom: 1px solid var(--line-soft);
-  background: #fbfaf7;
+  background: var(--surface);
 }
 .pane-close {
   width: 26px;
@@ -1369,7 +1369,7 @@ onUnmounted(() => {
   flex: none;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   cursor: pointer;
 }
@@ -1401,7 +1401,7 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: 6px;
   background: none;
-  color: #b9b5ab;
+  color: var(--muted-2);
   cursor: pointer;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
@@ -1417,7 +1417,7 @@ onUnmounted(() => {
   padding: 7px 11px;
   flex: none;
   border-bottom: 1px solid var(--line-soft);
-  background: #f8f7f3;
+  background: var(--surface);
   color: var(--muted);
 }
 .pane-select {
@@ -1427,12 +1427,12 @@ onUnmounted(() => {
   padding: 0 6px;
   font-size: 11px;
   color: var(--ink-2);
-  background: #fff;
+  background: var(--card);
   border: 1px solid var(--line);
   border-radius: 6px;
   cursor: pointer;
 }
-.pane-chapter-hint { font-size: 10px; color: #b6b2a8; flex: none; }
+.pane-chapter-hint { font-size: 10px; color: var(--muted-2); flex: none; }
 
 .pane-frame {
   flex: 1 1 auto;
@@ -1472,46 +1472,46 @@ onUnmounted(() => {
    已撤回——滚动条就留着，内容完整优先。 */
 .pdf-pane.has-doc .pane-head {
   background: #323234;
-  border-bottom-color: #3f3f42;
+  border-bottom-color: var(--ink-2);
 }
-.pdf-pane.has-doc .pane-title strong { color: #ecebe7; }
-.pdf-pane.has-doc .pane-sub { color: #a3a19b; }
+.pdf-pane.has-doc .pane-title strong { color: var(--hover); }
+.pdf-pane.has-doc .pane-sub { color: var(--muted-2); }
 .pdf-pane.has-doc .badge.brand-tag {
   background: rgba(120, 170, 240, 0.16);
-  color: #9dc3f0;
+  color: var(--blue-ink);
   border-color: rgba(120, 170, 240, 0.32);
 }
 .pdf-pane.has-doc .pane-close {
   background: #3a3a3c;
-  border-color: #4a4a4d;
-  color: #b9b6ae;
+  border-color: var(--ink-2);
+  color: var(--muted-2);
 }
-.pdf-pane.has-doc .pane-close:hover { color: #f2f0ea; border-color: #5e5e62; }
-.pdf-pane.has-doc .pane-act { color: #8e8b84; }
+.pdf-pane.has-doc .pane-close:hover { color: var(--hover); border-color: #5e5e62; }
+.pdf-pane.has-doc .pane-act { color: var(--muted); }
 .pdf-pane.has-doc .pane-act:hover {
-  background: #3f3f42;
+  background: var(--ink-2);
   border-color: #55555a;
-  color: #ecebe7;
+  color: var(--hover);
 }
 .pdf-pane.has-doc .pane-act.on {
   background: rgba(120, 170, 240, 0.18);
   border-color: rgba(120, 170, 240, 0.35);
-  color: #b6d2f2;
+  color: var(--blue-line);
 }
 .pdf-pane.has-doc .pane-act.remove:hover {
   background: rgba(226, 75, 74, 0.18);
   border-color: rgba(226, 75, 74, 0.42);
-  color: #f09595;
+  color: var(--red-line);
 }
 .pdf-pane.has-doc .pane-chapters {
   background: #2f2f31;
-  border-bottom-color: #3f3f42;
-  color: #8e8b84;
+  border-bottom-color: var(--ink-2);
+  color: var(--muted);
 }
 .pdf-pane.has-doc .pane-select {
   background: #3a3a3c;
-  border-color: #4a4a4d;
-  color: #d6d3cb;
+  border-color: var(--ink-2);
+  color: var(--line-strong);
 }
 .pdf-pane.has-doc .pane-chapter-hint { color: #74716b; }
 

@@ -180,7 +180,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onCaptureKeydown, tr
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(23, 24, 26, 0.32);
+  background: rgba(var(--shadow-color), 0.32);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -219,7 +219,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onCaptureKeydown, tr
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--card);
   color: var(--ink-2);
   font-family: var(--mono);
   font-size: 11.5px;

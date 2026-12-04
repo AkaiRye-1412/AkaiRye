@@ -10,13 +10,15 @@
  *
  * 渲染复用 rag/md 的 marked + DOMPurify + KaTeX 管线，和笔记预览同一套口径。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { renderMarkdown, toggleTaskLine } from '@/rag/md'
 import { useShortcutsStore } from '@/stores/shortcuts'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
 import { imageFilesFrom, uploadImages } from '@/utils/image'
+import { applyTabIndent, insideFence } from '@/utils/indent'
 import { matchesCombo } from '@/utils/shortcuts'
+import { handleWikiClick } from '@/utils/wikilink'
 
 const props = defineProps<{
   modelValue: string
@@ -146,6 +148,11 @@ function emitValue() {
 onMounted(() => {
   lastEmitted = props.modelValue
   parse(props.modelValue)
+  document.addEventListener('keydown', onDocKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onDocKeydown)
 })
 
 // 外部换纸 / 重新载入：整篇替换，退出编辑态（光标交给父组件的 focus()）
@@ -158,6 +165,279 @@ watch(
     parse(v)
   },
 )
+
+/* ---------------- 选区：跨块选中、复制、删除 ---------------- */
+
+/**
+ * 纸面是「渲染态一堆 div + 编辑态一个 textarea」，浏览器原生选区只认 DOM。
+ * 拖选跨过好几段时，松手会触发 click → enterEdit，整块 DOM 被换成 textarea，
+ * 选区当场消失（于是只能按住左键时才按得了 Ctrl+C）；而渲染态本身又不可编辑，
+ * 选中几段按退格毫无反应。这一段就补这两件事：
+ *
+ * 1. 有选区时一律不切编辑器 → 松手后选区还在，Ctrl+C / 右键复制照常；
+ * 2. 选区端点按「渲染文本 → 源码偏移」映射回 Markdown 原文，
+ *    Delete / Backspace 能真正删掉（含一次跨多段、多块）；
+ * 3. Ctrl+A 只选纸面内容，不把左边的侧栏、标题栏一起圈进去。
+ */
+
+/** 渲染文本（已经丢掉 ** # > 这些记号）与源码做 LCS 对齐，得到「渲染第 i 字 → 源码下标」 */
+function buildMap(source: string, plain: string): Int32Array {
+  const n = plain.length
+  const m = source.length
+  const map = new Int32Array(n).fill(-1)
+  if (!n || !m) return map
+  // 超长块退化按比例估算（正常段落远达不到这个规模，纯粹防卡死）
+  if (n * m > 900_000) {
+    for (let i = 0; i < n; i++) map[i] = Math.min(m - 1, Math.floor(((i + 1) * m) / n))
+    return map
+  }
+  const w = m + 1
+  const dp = new Int32Array((n + 1) * w)
+  for (let i = 1; i <= n; i++) {
+    const code = plain.charCodeAt(i - 1)
+    const row = i * w
+    const prev = row - w
+    for (let j = 1; j <= m; j++) {
+      dp[row + j] =
+        code === source.charCodeAt(j - 1)
+          ? dp[prev + j - 1] + 1
+          : Math.max(dp[prev + j], dp[row + j - 1])
+    }
+  }
+  let i = n
+  let j = m
+  while (i > 0 && j > 0) {
+    if (plain.charCodeAt(i - 1) === source.charCodeAt(j - 1)) {
+      map[i - 1] = j - 1
+      i -= 1
+      j -= 1
+    } else if (dp[(i - 1) * w + j] >= dp[i * w + j - 1]) i -= 1
+    else j -= 1
+  }
+  // 没对上号的（图片、被渲染器吞掉的符号）顺延到前一个匹配位，保证单调
+  let last = 0
+  for (let k = 0; k < n; k++) {
+    if (map[k] >= 0) last = map[k]
+    else map[k] = last
+  }
+  return map
+}
+
+/** 按块原文缓存映射：同一段文本的渲染结果是确定的 */
+const mapCache = new Map<string, Int32Array>()
+
+function mapFor(text: string, renderEl: HTMLElement): Int32Array {
+  const hit = mapCache.get(text)
+  if (hit) return hit
+  const map = buildMap(text, plainOf(renderEl))
+  if (mapCache.size > 300) mapCache.clear()
+  mapCache.set(text, map)
+  return map
+}
+
+/** 渲染块里的纯文本（去掉复制按钮、KaTeX 的隐藏 MathML 副本，免得和正文对不上） */
+function plainOf(el: HTMLElement): string {
+  const clone = el.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('.code-copy, .katex-mathml').forEach((n) => n.remove())
+  return clone.textContent || ''
+}
+
+/** 纸面上的块元素，顺序与 blocks 一致 */
+function blockEls(): HTMLElement[] {
+  const wrap = wrapEl.value
+  if (!wrap) return []
+  return Array.from(wrap.children).filter(
+    (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains('blk'),
+  )
+}
+
+/** 选区端点 → 块内「渲染文本偏移」 */
+function renderedOffset(renderEl: HTMLElement, node: Node, offset: number): number | null {
+  if (node !== renderEl && !renderEl.contains(node)) return null
+  const r = document.createRange()
+  try {
+    r.selectNodeContents(renderEl)
+    r.setEnd(node, offset)
+  } catch {
+    return null
+  }
+  const holder = document.createElement('div')
+  holder.appendChild(r.cloneContents())
+  holder.querySelectorAll('.code-copy, .katex-mathml').forEach((n) => n.remove())
+  return (holder.textContent || '').length
+}
+
+interface Boundary {
+  /** 第几块 */
+  i: number
+  /** 块内源码偏移 */
+  off: number
+}
+
+/**
+ * 选区端点 → (块号, 源码偏移)；落在编辑区/纸面以外返回 null。
+ *
+ * start=true 表示这是选区起点：要落到「下一个被选中的字符」在源码里的位置，
+ * 否则起点会停在 **粗体** 的开头、把两个 * 一起删掉（终点反过来，取上一个字符 +1）。
+ * 这就是为什么不传坐标而传 start/end。
+ */
+function boundaryOf(node: Node | null, offset: number, start: boolean): Boundary | null {
+  const wrap = wrapEl.value
+  if (!wrap || !node) return null
+  const kids = blockEls()
+  if (!kids.length) return null
+
+  let blk: HTMLElement | null = null
+  /** 块内渲染文本偏移，Infinity 表示「到这一块末尾」 */
+  let at = 0
+
+  if (node === wrap) {
+    // Ctrl+A 全选纸面时，端点是纸面本身，按子节点序号落到首/尾块
+    if (offset <= 0) {
+      blk = kids[0]
+      at = 0
+    } else if (start) {
+      blk = kids[Math.min(offset, kids.length - 1)]
+      at = 0
+    } else {
+      blk = kids[Math.min(offset, kids.length) - 1]
+      at = Number.POSITIVE_INFINITY
+    }
+  } else {
+    if (!wrap.contains(node)) return null
+    const el = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement
+    blk = (el?.closest('.blk') as HTMLElement | null) ?? null
+    if (!blk || !wrap.contains(blk)) return null
+    const renderEl = blk.querySelector('.blk-render') as HTMLElement | null
+    if (!renderEl) {
+      at = 0
+    } else {
+      const got = renderedOffset(renderEl, node, offset)
+      if (got === null) return null
+      at = got
+    }
+  }
+
+  const i = kids.indexOf(blk as HTMLElement)
+  if (i < 0) return null
+  const text = blocks.value[i]?.text ?? ''
+  if (!text) return { i, off: 0 }
+  if (!Number.isFinite(at)) return { i, off: start ? 0 : text.length }
+  if (at <= 0) return { i, off: 0 }
+
+  const renderEl = blk!.querySelector('.blk-render') as HTMLElement | null
+  if (!renderEl) return { i, off: 0 }
+  const map = mapFor(text, renderEl)
+  if (at >= map.length) return { i, off: text.length }
+  const src = start ? map[at] : map[at - 1] + 1
+  return { i, off: Math.min(text.length, src) }
+}
+
+/** 当前纸面是不是有正在选中的文字（拖选 / 双击选词 / Ctrl+A 之后都算） */
+function hasPaperSelection(): boolean {
+  const sel = window.getSelection()
+  const wrap = wrapEl.value
+  if (!sel || !wrap || sel.isCollapsed || !sel.rangeCount) return false
+  if (!wrap.contains(sel.anchorNode) || !wrap.contains(sel.focusNode)) return false
+  return !!sel.toString().trim()
+}
+
+function keepSelection(ev: MouseEvent): boolean {
+  if (!hasPaperSelection()) return false
+  ev.preventDefault()
+  return true
+}
+
+/** 把当前块拼成一整篇（与 serialize 同口径），并记下每块在全文里的起止 */
+function flatten(): { text: string; starts: number[]; lens: number[] } {
+  let text = ''
+  const starts: number[] = []
+  const lens: number[] = []
+  for (const b of blocks.value) {
+    const t = b.text.replace(/\s+$/, '')
+    if (!t.trim()) {
+      starts.push(-1)
+      lens.push(0)
+      continue
+    }
+    if (text) text += b.gap ? '\n\n' : '\n'
+    starts.push(text.length)
+    lens.push(t.length)
+    text += t
+  }
+  return { text, starts, lens }
+}
+
+function absOf(flat: ReturnType<typeof flatten>, p: Boundary): number {
+  const st = flat.starts[p.i]
+  if (st < 0) {
+    // 空块已被 serialize 丢掉：落到它后面最近的一段开头
+    for (let k = p.i + 1; k < flat.starts.length; k++) {
+      if (flat.starts[k] >= 0) return flat.starts[k]
+    }
+    return flat.text.length
+  }
+  return st + Math.min(p.off, flat.lens[p.i])
+}
+
+/** 删掉选区对应的原文（可跨块），返回是否真的删了 */
+function deleteSelection(range: Range): boolean {
+  const a = boundaryOf(range.startContainer, range.startOffset, true)
+  const b = boundaryOf(range.endContainer, range.endOffset, false)
+  if (!a || !b) return false
+  const flat = flatten()
+  let s = absOf(flat, a)
+  let e = absOf(flat, b)
+  if (s > e) [s, e] = [e, s]
+  if (e <= s) return false
+  const next = flat.text.slice(0, s) + flat.text.slice(e)
+  editingId.value = null
+  parse(next)
+  emitValue()
+  window.getSelection()?.removeAllRanges()
+  return true
+}
+
+function isField(el: EventTarget | null): boolean {
+  const e = el as HTMLElement | null
+  if (!e || !e.tagName) return false
+  const tag = e.tagName
+  return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || e.isContentEditable === true
+}
+
+/**
+ * 纸面不在编辑态时，键盘事件落在 body 上，只能挂在 document 上接。
+ * 正在 textarea 里打字时一律放行原生行为（单块内的选区本来就归浏览器管）。
+ */
+function onDocKeydown(ev: KeyboardEvent) {
+  const wrap = wrapEl.value
+  if (!wrap) return
+  const mod = ev.ctrlKey || ev.metaKey
+
+  // Ctrl+A：只圈纸面，别把侧栏和标题栏一起选进来
+  if (mod && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'a') {
+    if (isField(document.activeElement)) return
+    const sel = window.getSelection()
+    if (!sel?.anchorNode || !wrap.contains(sel.anchorNode)) return
+    ev.preventDefault()
+    const r = document.createRange()
+    r.selectNodeContents(wrap)
+    sel.removeAllRanges()
+    sel.addRange(r)
+    return
+  }
+
+  if (ev.key !== 'Backspace' && ev.key !== 'Delete') return
+  if (mod || ev.altKey) return
+  if (isField(ev.target)) return
+
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return
+  const range = sel.getRangeAt(0)
+  if (!wrap.contains(range.startContainer) || !wrap.contains(range.endContainer)) return
+  if (!sel.toString().trim()) return
+  if (deleteSelection(range)) ev.preventDefault()
+}
 
 /* ---------------- 编辑态 ---------------- */
 
@@ -186,6 +466,12 @@ async function enterEdit(i: number, caret = -1) {
   pendingCaret = caret
   await nextTick()
   focusInput()
+}
+
+/** 空块点击：拖选收尾时别抢焦点（否则选区被 textarea 顶掉） */
+function onEmptyClick(ev: MouseEvent, i: number) {
+  if (keepSelection(ev)) return
+  void enterEdit(i, 0)
 }
 
 /** 把点击位置换算成源码里的光标位置（渲染后标记符号消失，只能按文本片段对位）。 */
@@ -228,15 +514,16 @@ function caretByPoint(block: Block, el: HTMLElement, x: number, y: number): numb
 async function onRenderClick(ev: MouseEvent, i: number) {
   const target = ev.target as HTMLElement
 
+  // 拖选 / 双击选词之后松手也会触发 click：这时千万别切进源码态，
+  // 整块 DOM 一换，选区当场消失（松手后连 Ctrl+C 都复制不到东西）。
+  if (keepSelection(ev)) return
+
+  // wiki 链接 [[笔记]]：站内跳转，别落进编辑态（它没有 href，走不了下面那条分支）
+  if (handleWikiClick(ev)) return
+
   // 任务清单：点整行就地勾选/取消（复选框本身 pointer-events:none，见 main.css）
   const taskItem = target.closest('li.task-item') as HTMLElement | null
   if (taskItem) {
-    const sel = window.getSelection()
-    if (sel && !sel.isCollapsed && sel.toString().trim()) {
-      // 正在选字，别误勾；但这一下也不该跳进源码态，直接吞掉
-      ev.preventDefault()
-      return
-    }
     const el = ev.currentTarget as HTMLElement
     const idx = Array.from(el.querySelectorAll('li.task-item')).indexOf(taskItem)
     const next = idx >= 0 ? toggleTaskLine(blocks.value[i].text, idx) : null
@@ -285,6 +572,14 @@ function onInput(ev: Event, i: number) {
   emitValue()
 }
 
+/** Tab / Shift+Tab：在光标处缩进（execCommand 触发的 input 会走 onInput 同步状态） */
+function applyIndent(ta: HTMLTextAreaElement, i: number, outdent: boolean) {
+  if (!applyTabIndent(ta, outdent)) return
+  blocks.value[i].text = ta.value
+  autosize(ta)
+  emitValue()
+}
+
 /**
  * 失焦后延迟一帧再判断：回车另起一段时会先把旧 textarea 卸载、再聚焦新块，
  * 那次"假失焦"必须忽略，否则刚开的新块立刻又被关掉（焦点丢失、后续打字无响应）。
@@ -307,13 +602,6 @@ async function insertAfter(i: number, text: string) {
   emitValue()
   await nextTick()
   focusInput()
-}
-
-/** 光标之前是否还在未闭合的代码围栏里 */
-function insideFence(src: string, pos: number): boolean {
-  const head = src.slice(0, pos)
-  const n = (head.match(/^\s*(```+|~~~+)/gm) || []).length
-  return n % 2 === 1
 }
 
 /**
@@ -348,6 +636,13 @@ function onKeydown(ev: KeyboardEvent, i: number) {
   const start = ta.selectionStart
   const end = ta.selectionEnd
   const text = ta.value
+
+  // Tab / Shift+Tab：在光标处插入/回退一级缩进（textarea 默认把 Tab 当切焦点，按了没反应）
+  if (ev.key === 'Tab') {
+    ev.preventDefault()
+    applyIndent(ta, i, ev.shiftKey)
+    return
+  }
 
   // 回车＝另起一段；列表/引用内续行并自动接标记，代码块内换行
   if (ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
@@ -414,6 +709,7 @@ function onKeydown(ev: KeyboardEvent, i: number) {
 /** 点纸面空白处（最后一块下方）：落到最后一段继续写 */
 function onWrapClick(ev: MouseEvent) {
   if (ev.target !== wrapEl.value) return
+  if (keepSelection(ev)) return
   const last = blocks.value.length - 1
   if (last < 0) return
   const target = blocks.value[last]
@@ -583,7 +879,7 @@ defineExpose({ focus, focusText })
       <div
         v-else
         class="blk-empty"
-        @click="enterEdit(i, 0)"
+        @click="onEmptyClick($event, i)"
       >
         <span v-if="isEmpty" class="blk-hint">{{ placeholder }}</span>
       </div>
@@ -601,11 +897,11 @@ defineExpose({ focus, focusText })
   overflow: auto;
   width: 100%;
   position: relative;
-  border: 1px solid rgba(255, 255, 255, 0.45);
+  border: 1px solid var(--glass-3);
   border-radius: 10px;
-  /* 与知识助手气泡同款：--glass-strong = rgba(255,255,255,.48) + 背景模糊，
+  /* 与知识助手气泡同款：--glass-strong = var(--glass-3) + 背景模糊，
      壁纸透一点上来，纸面不再是一块实心白 */
-  background: var(--glass-strong, rgba(255, 255, 255, 0.48));
+  background: var(--glass-strong, var(--glass-3));
   backdrop-filter: var(--glass-blur, blur(22px));
   /* 底部留白：纸面最后一行不该被钉在边框上。这块高度进入滚动区（不占可视区），
      写到最后一行时仍可继续往下滚，让光标离开底边；点这块空白落到最后一段继续写。 */
@@ -624,7 +920,7 @@ defineExpose({ focus, focusText })
 .live-md.drag-in {
   border-color: var(--blue);
   border-style: dashed;
-  background: rgba(240, 246, 253, 0.9);
+  background: var(--blue-soft);
 }
 
 /* ---- 图片粘贴/拖入的临时提示 ---- */
@@ -641,12 +937,12 @@ defineExpose({ focus, focusText })
   pointer-events: none;
 }
 .lm-drop {
-  background: var(--blue-soft, #eaf2fd);
+  background: var(--blue-soft, var(--blue-soft));
   color: var(--blue-ink, #1d5fa8);
   border: 1px dashed var(--blue-line);
 }
 .lm-busy {
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--glass-5);
   color: var(--muted);
   border: 1px solid var(--line-soft);
 }
@@ -666,7 +962,7 @@ defineExpose({ focus, focusText })
   border: 0;
   outline: none;
   border-radius: 6px;
-  background: rgba(244, 244, 237, 0.92);
+  background: var(--card);
   box-shadow: inset 2px 0 0 rgba(42, 120, 214, 0.35);
   padding: 2px 7px 2px 9px;
   margin: 0 -7px;
@@ -677,7 +973,7 @@ defineExpose({ focus, focusText })
   caret-color: var(--blue);
 }
 .blk-input::placeholder {
-  color: #a9a79f;
+  color: var(--muted-2);
 }
 
 /* ---- 空块：留一条可点击的线 ---- */
@@ -689,10 +985,10 @@ defineExpose({ focus, focusText })
   align-items: center;
 }
 .blk-empty:hover {
-  background: rgba(246, 246, 241, 0.7);
+  background: var(--glass-4);
 }
 .blk-hint {
-  color: #a9a79f;
+  color: var(--muted-2);
   white-space: pre-line;
   font-size: 13px;
   line-height: 1.9;
@@ -769,6 +1065,16 @@ defineExpose({ focus, focusText })
 .blk-render :deep(em) {
   color: var(--ink);
 }
+/* ==高亮==：浏览器默认那层亮黄在深色纸面上刺眼，统一走令牌 */
+.blk-render :deep(mark) {
+  background: var(--mark-bg);
+  color: var(--mark-ink);
+  border-radius: 3px;
+  padding: 0 2px;
+  /* 高亮跨行折断时每一行都保留圆角与底色，而不是只在首尾画 */
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
 .blk-render :deep(a) {
   color: var(--blue-ink);
 }
@@ -790,8 +1096,8 @@ defineExpose({ focus, focusText })
   font-size: 12px;
   padding: 1px 4px;
   border-radius: 4px;
-  background: #f3f2ec;
-  color: #8a5a2b;
+  background: var(--surface);
+  color: var(--amber-ink);
 }
 .blk-render :deep(table) {
   border-collapse: collapse;
@@ -806,7 +1112,7 @@ defineExpose({ focus, focusText })
   text-align: left;
 }
 .blk-render :deep(th) {
-  background: #faf9f5;
+  background: var(--surface);
   font-weight: 600;
 }
 .blk-render :deep(img) {
@@ -835,7 +1141,7 @@ defineExpose({ focus, focusText })
   margin: 0;
   padding: 10px 12px;
   border-radius: 8px;
-  background: #f7f6f1;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   overflow: auto;
   font-size: 12px;
@@ -857,7 +1163,7 @@ defineExpose({ focus, focusText })
   padding: 0 7px;
   border: 1px solid var(--line-soft);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   font-size: 10.5px;
   opacity: 0;

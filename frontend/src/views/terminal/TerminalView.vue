@@ -478,7 +478,7 @@ function onResize() {
   gap: 4px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line-soft);
-  background: rgba(247, 246, 242, 0.6);
+  background: var(--hover);
   flex-wrap: wrap;
 }
 
@@ -496,13 +496,13 @@ function onResize() {
   border: 1px solid transparent;
   white-space: nowrap;
 }
-.term-tab:hover { background: #f1f0eb; }
+.term-tab:hover { background: var(--hover); }
 .term-tab.active {
-  background: #fff;
+  background: var(--card);
   color: var(--ink);
   border-color: var(--line);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(23, 24, 26, 0.06);
+  box-shadow: 0 1px 2px rgba(var(--shadow-color), 0.06);
 }
 .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
 .tab-dot.ok { background: var(--green); }
@@ -518,7 +518,7 @@ function onResize() {
   color: var(--muted);
   padding: 0;
 }
-.tab-close:hover { background: #e8e6df; color: var(--ink); }
+.tab-close:hover { background: var(--surface); color: var(--ink); }
 .term-add {
   width: 28px;
   height: 28px;
@@ -529,7 +529,7 @@ function onResize() {
   place-items: center;
   color: var(--ink-2);
 }
-.term-add:hover { background: #f1f0eb; color: var(--ink); }
+.term-add:hover { background: var(--hover); color: var(--ink); }
 
 .term-meta {
   margin-left: auto;
@@ -577,7 +577,7 @@ function onResize() {
   color: #8b8880;
   gap: 4px;
 }
-.term-empty p { margin: 3px 0; font-size: 13.5px; color: #c9c7c1; }
+.term-empty p { margin: 3px 0; font-size: 13.5px; color: var(--line-strong); }
 .term-empty .empty-sub { font-size: 11.5px; color: #8b8880; }
 .term-empty .empty-ic {
   width: 58px;

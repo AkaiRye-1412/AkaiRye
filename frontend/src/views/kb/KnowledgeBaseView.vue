@@ -587,7 +587,7 @@ onUnmounted(() => {
 .kb-progress {
   padding: 10px 14px 11px;
   border-top: 1px solid var(--line-soft);
-  background: #fbfcfe;
+  background: var(--surface);
 }
 .kp-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; }
 .kp-label { display: inline-flex; align-items: center; gap: 5px; color: var(--blue-ink); font-weight: 600; }
@@ -598,7 +598,7 @@ onUnmounted(() => {
   height: 5px;
   margin: 7px 0 5px;
   border-radius: 99px;
-  background: #e8eaf0;
+  background: var(--line-strong);
   overflow: hidden;
 }
 .kp-bar i {
@@ -648,9 +648,9 @@ onUnmounted(() => {
   font-size: 11.5px;
   font-weight: 650;
   color: var(--ink);
-  background: rgba(255, 255, 255, 0.58);
+  background: var(--glass-4);
   letter-spacing: 0.3px;
-  border-bottom: 1px solid rgba(226, 223, 214, 0.95);
+  border-bottom: 1px solid var(--hairline);
 }
 
 .kb-list { flex: 1; min-height: 0; overflow-y: auto; }
@@ -671,15 +671,15 @@ onUnmounted(() => {
   letter-spacing: 0.2px;
   text-align: left;
   color: var(--blue-ink);
-  background: #f4f8fe;
+  background: var(--blue-soft);
   border: 0;
-  border-top: 1px solid #e4edfb;
-  border-bottom: 1px solid #eff5fd;
+  border-top: 1px solid var(--blue-line);
+  border-bottom: 1px solid var(--blue-soft);
   cursor: pointer;
   appearance: none;
   transition: background 0.12s;
 }
-.kb-group:hover { background: #eaf2fd; }
+.kb-group:hover { background: var(--blue-soft); }
 .kb-group:focus-visible { outline: 2px solid var(--blue-line); outline-offset: -2px; }
 .kb-chev { flex: none; transform: rotate(90deg); transition: transform 0.15s ease; }
 .kb-chev.folded { transform: rotate(0deg); }
@@ -689,7 +689,7 @@ onUnmounted(() => {
   font-weight: 500;
   font-size: 9.5px;
   color: var(--blue-ink);
-  background: #fff;
+  background: var(--card);
   border: 1px solid var(--blue-line);
   border-radius: 99px;
   padding: 0 5px;
@@ -699,11 +699,11 @@ onUnmounted(() => {
 .kb-row {
   padding-top: 8px;
   padding-bottom: 8px;
-  border-bottom: 1px solid #f5f4f0;
+  border-bottom: 1px solid var(--line-soft);
   font-size: 12px;
   transition: background 0.1s;
 }
-.kb-row:hover { background: #f8f9fb; }
+.kb-row:hover { background: var(--hover); }
 
 .kr-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .kr-title {
@@ -745,7 +745,7 @@ onUnmounted(() => {
 .kb-badge.ok { background: var(--green-soft); color: var(--green-ink); border-color: var(--green-line); }
 .kb-badge.warn { background: var(--amber-soft); color: var(--amber-ink); border-color: var(--amber-line); }
 .kb-badge.bad { background: var(--red-soft); color: var(--red); border-color: var(--red-line); }
-.kb-badge.muted { background: #f4f4f1; color: var(--muted); border-color: var(--line-soft); }
+.kb-badge.muted { background: var(--surface); color: var(--muted); border-color: var(--line-soft); }
 
 .kr-chunks { font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 /* 最近更新是这行的关键字段，之前被两层规则覆盖成最浅的 muted，几乎看不见 */
@@ -759,17 +759,17 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: 6px;
   background: none;
-  color: #b9b5ab;
+  color: var(--muted-2);
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 /* 行内双操作：移出/恢复 + 重建，末尾列 62px 并排 */
 .kr-acts { display: flex; gap: 2px; justify-content: flex-end; }
 .kr-acts .kr-act { width: 22px; height: 22px; }
 .kr-acts .kr-act:disabled { opacity: 0.45; }
-.kb-row:hover .kr-act { color: var(--blue-ink); border-color: var(--line); background: #fff; }
+.kb-row:hover .kr-act { color: var(--blue-ink); border-color: var(--line); background: var(--card); }
 .kr-act:hover { background: var(--blue-soft) !important; border-color: var(--blue-line) !important; }
 /* 移出按钮：hover 才转红，避免被误读成「删除文件」 */
-.kr-act.remove { color: #c3bfb5; }
+.kr-act.remove { color: var(--line-strong); }
 .kb-row:hover .kr-act.remove { color: var(--red); }
 .kr-act.remove:hover {
   background: var(--red-soft) !important;

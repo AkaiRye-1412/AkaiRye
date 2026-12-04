@@ -339,7 +339,7 @@ async function onPromoted(note: Record<string, any>) {
   color: #2f7a52;
 }
 .status.err {
-  color: #b3443c;
+  color: var(--red);
 }
 .spin-dot {
   width: 6px;
@@ -375,7 +375,7 @@ async function onPromoted(note: Record<string, any>) {
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: #fff;
+  background: var(--card);
   box-shadow: var(--shadow-pop);
 }
 .hist-empty {
@@ -393,7 +393,7 @@ async function onPromoted(note: Record<string, any>) {
   padding: 2px 3px 2px 0;
 }
 .hist-item:hover {
-  background: #f6f6f1;
+  background: var(--surface);
 }
 .hist-item.active {
   background: var(--blue-soft);
@@ -452,8 +452,8 @@ async function onPromoted(note: Record<string, any>) {
   color: var(--muted);
 }
 .hist-del:hover {
-  background: #f0e6e4;
-  color: #b3443c;
+  background: var(--red-soft);
+  color: var(--red);
 }
 .hist-confirm,
 .hist-cancel {
@@ -461,16 +461,16 @@ async function onPromoted(note: Record<string, any>) {
   padding: 0 7px;
   border-radius: 7px;
   border: 1px solid var(--line);
-  background: #fff;
+  background: var(--card);
   font-size: 11.5px;
   color: var(--ink-2);
 }
 .hist-confirm {
-  border-color: #e0b6b2;
-  color: #b3443c;
+  border-color: var(--red-line);
+  color: var(--red);
 }
 .hist-confirm:hover {
-  background: #fdf2f1;
+  background: var(--red-soft);
 }
 
 /* ---- 纸面容器（渲染与排版样式在 LiveMarkdown 组件里） ---- */

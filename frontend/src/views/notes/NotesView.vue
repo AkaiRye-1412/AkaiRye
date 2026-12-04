@@ -23,7 +23,9 @@ import { useShortcutsStore } from '@/stores/shortcuts'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
 import { imageFilesFrom, uploadImages } from '@/utils/image'
+import { applyTabIndent } from '@/utils/indent'
 import { matchesCombo } from '@/utils/shortcuts'
+import { invalidateWikiIndex } from '@/utils/wikilink'
 import Icon from '@/components/Icon.vue'
 import LiveMarkdown from '@/components/LiveMarkdown.vue'
 
@@ -196,6 +198,8 @@ async function refreshList() {
     notes.value = []
     listError.value = (e as Error).message
   }
+  // 列表变了（新建 / 改名 / 删除）→ wiki 链接的索引跟着失效，免得点到旧路径
+  invalidateWikiIndex()
 }
 
 /* ---------------- 编辑器 ---------------- */
@@ -436,6 +440,16 @@ function onEdit() {
 function scheduleSaveNow() {
   if (saveTimer) window.clearTimeout(saveTimer)
   void doSave(false)
+}
+
+/** 源码态 textarea 的 Tab 缩进：在光标处插一级（默认行为是把焦点切走，等于没反应） */
+function onEditorKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Tab') return
+  ev.preventDefault()
+  const ta = ev.currentTarget as HTMLTextAreaElement
+  if (!applyTabIndent(ta, ev.shiftKey)) return
+  content.value = ta.value
+  onEdit()
 }
 
 /* ---------------- 图片：粘贴 / 拖入 ---------------- */
@@ -1154,6 +1168,7 @@ onUnmounted(() => {
             spellcheck="false"
             placeholder="直接编辑这份 .md，Ctrl+S 立即保存（可直接粘贴/拖入图片）…"
             @input="onEdit"
+            @keydown="onEditorKeydown"
             @paste="onPaste"
           />
           <div v-if="uploadingImage" class="editor-busy">图片上传中…</div>
@@ -1283,7 +1298,7 @@ onUnmounted(() => {
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--card);
   font-size: 12.5px;
   color: var(--ink);
   font-family: inherit;
@@ -1295,7 +1310,7 @@ onUnmounted(() => {
   height: 18px;
   padding: 0 6px;
   border-radius: 5px;
-  background: #f2f1ec;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   color: var(--ink-2);
   font-size: 10px;
@@ -1316,7 +1331,7 @@ onUnmounted(() => {
   padding: 0 9px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   width: 230px;
   transition: border-color 0.14s, box-shadow 0.14s;
@@ -1325,7 +1340,7 @@ onUnmounted(() => {
 .search-field input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12.5px; color: var(--ink); }
 .search-field input::placeholder { color: var(--muted); }
 .search-clear { border: 0; background: transparent; color: var(--muted); display: grid; place-items: center; padding: 2px; border-radius: 4px; }
-.search-clear:hover { background: #f1f0eb; color: var(--ink); }
+.search-clear:hover { background: var(--hover); color: var(--ink); }
 
 .notes-table-head,
 .note-row {
@@ -1366,17 +1381,17 @@ onUnmounted(() => {
   .page-notes.split .cleanup-btn { display: none; }
 }
 .page-notes.split .notes-list { max-height: none; flex: 1; }
-.page-notes.split .note-row.active { background: #eef4fb; box-shadow: inset 2px 0 0 var(--blue); }
-.page-notes.split .note-row.active:hover { background: #e9f1fa; }
+.page-notes.split .note-row.active { background: var(--blue-soft); box-shadow: inset 2px 0 0 var(--blue); }
+.page-notes.split .note-row.active:hover { background: var(--blue-soft); }
 .notes-table-head {
   height: 32px;
   font-size: 11.5px;
   font-weight: 650;
   color: var(--ink);
   border-top: 1px solid var(--line-soft);
-  border-bottom: 1px solid rgba(226, 223, 214, 0.95);
+  border-bottom: 1px solid var(--hairline);
   /* 表头是一条贯穿的窄带，底色比卡片略实一点才能从下面透出的壁纸里立起来 */
-  background: rgba(255, 255, 255, 0.58);
+  background: var(--glass-4);
   letter-spacing: 0.3px;
 }
 .notes-list { display: flex; flex-direction: column; max-height: calc(100vh - 300px); overflow: auto; }
@@ -1391,18 +1406,18 @@ onUnmounted(() => {
   font-weight: 600;
   letter-spacing: 0.2px;
   color: var(--blue-ink);
-  background: #f4f8fe;
-  border-top: 1px solid #e4edfb;
+  background: var(--blue-soft);
+  border-top: 1px solid var(--blue-line);
   /* 整条组头即折叠开关 */
   cursor: pointer;
   user-select: none;
   transition: background 0.12s;
 }
-.notes-group-label:hover { background: #eaf2fe; }
-.notes-group-label:active { background: #e2edfd; }
+.notes-group-label:hover { background: var(--blue-soft); }
+.notes-group-label:active { background: var(--blue-soft); }
 .notes-group-label:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 /* 收起时组头压暗一档 + 保留一个底部细线，视觉上像「合上的抽屉」 */
-.notes-group-label.collapsed { background: #f0f5fd; border-bottom: 1px solid #e4edfb; }
+.notes-group-label.collapsed { background: var(--blue-soft); border-bottom: 1px solid var(--blue-line); }
 .notes-group-label.collapsed > span { opacity: 0.75; }
 .notes-group-label .ngl-caret { color: var(--blue); opacity: 0.65; }
 .notes-group-label svg { color: var(--blue); opacity: 0.7; }
@@ -1414,7 +1429,7 @@ onUnmounted(() => {
   height: 15px;
   padding: 0 5px;
   border-radius: 999px;
-  background: #fff;
+  background: var(--card);
   border: 1px solid var(--blue-line);
   color: var(--blue-ink);
   font-size: 9.5px;
@@ -1422,8 +1437,8 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
-.note-row { padding: 10px 18px; border-top: 1px solid #f4f3ee; cursor: pointer; transition: background 0.1s; }
-.note-row:hover { background: #f8f9fb; }
+.note-row { padding: 10px 18px; border-top: 1px solid var(--line-soft); cursor: pointer; transition: background 0.1s; }
+.note-row:hover { background: var(--hover); }
 .nr-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .nr-title {
   font-size: 13.5px;
@@ -1453,7 +1468,7 @@ onUnmounted(() => {
   display: grid;
   place-items: center;
 }
-.nr-go-ic { color: #b7b3a9; }
+.nr-go-ic { color: var(--muted-2); }
 /* 悬停时箭头让位给删除按钮（占同一格，不改变行高/列宽） */
 .nr-del {
   position: absolute;
@@ -1485,7 +1500,7 @@ onUnmounted(() => {
 .list-error p { margin: 0; font-size: 13px; }
 .list-error .err-sub { font-size: 11.5px; color: var(--muted); max-width: 460px; line-height: 1.6; margin-bottom: 6px; }
 .foot-item { display: inline-flex; align-items: center; gap: 5px; }
-.foot-right { margin-left: auto; font-family: var(--mono); font-size: 10px; color: #a6a29a; }
+.foot-right { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--muted-2); }
 
 /* ==================== 编辑器 ==================== */
 .note-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
@@ -1520,7 +1535,7 @@ onUnmounted(() => {
 }
 .index-chip.pending { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-ink); }
 .index-chip.failed { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
-.index-chip.excluded { background: #f2f1ec; border-color: var(--line); color: var(--muted); }
+.index-chip.excluded { background: var(--surface); border-color: var(--line); color: var(--muted); }
 
 .head-warn {
   display: flex;
@@ -1548,7 +1563,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   padding: 0 10px;
-  background: #f6f5f0;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   border-radius: 8px;
   font-size: 12px;
@@ -1561,14 +1576,14 @@ onUnmounted(() => {
   align-items: center;
   gap: 4px;
   padding: 0 8px;
-  background: #f6f5f0;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   border-radius: 8px;
   overflow: hidden;
 }
 .nf-empty { font-size: 10.5px; color: var(--muted); }
 
-/* 编辑卡整体改成与知识助手气泡同款的玻璃底（--glass-strong = rgba(255,255,255,.48)）：
+/* 编辑卡整体改成与知识助手气泡同款的玻璃底（--glass-strong = var(--glass-3)）：
    原来内部 editor-area 是纯白 #fff，把卡片本身的玻璃感盖掉了，看起来像一张实心纸。 */
 .editor-card {
   display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; overflow: hidden;
@@ -1580,7 +1595,7 @@ onUnmounted(() => {
   gap: 10px;
   padding: 8px 13px;
   border-bottom: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--glass-1);
   flex-wrap: wrap;
   flex: none;
 }
@@ -1596,7 +1611,7 @@ onUnmounted(() => {
   padding: 3px 10px;
   border: 1px solid var(--line-soft);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.94);
+  background: var(--glass-5);
   color: var(--muted);
   font-size: 11.5px;
   pointer-events: none;
@@ -1608,7 +1623,7 @@ onUnmounted(() => {
   align-items: center;
   border: 1px solid var(--line-soft);
   border-radius: 6px;
-  background: #fff;
+  background: var(--card);
   overflow: hidden;
 }
 .pane-switch button {
@@ -1622,8 +1637,8 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .pane-switch button + button { border-left: 1px solid var(--line-soft); }
-.pane-switch button.active { background: #eef4fb; color: #2f6fb3; }
-.pane-switch button:not(.active):hover { background: #f6f5f1; color: #3a3f47; }
+.pane-switch button.active { background: var(--blue-soft); color: var(--blue-ink); }
+.pane-switch button:not(.active):hover { background: var(--hover); color: var(--ink-2); }
 .editor-input {
   flex: 1;
   width: 100%;
@@ -1636,12 +1651,12 @@ onUnmounted(() => {
   font-family: var(--mono);
   font-size: 12.6px;
   line-height: 1.9;
-  color: #24262b;
+  color: var(--ink);
   background: transparent;
   tab-size: 2;
   min-height: 0;
 }
-.editor-input::selection { background: #d8e9fb; }
+.editor-input::selection { background: var(--blue-soft); }
 .editor-preview { flex: 1; min-height: 0; overflow: auto; padding: 16px 22px 30px; font-size: 13px; }
 /* 实时纸面（LiveMarkdown 组件）：它自带的边框/白底是给草稿箱浮层准备的，
    塞进这张卡片里会变成「卡中卡」，这里把外层装饰抹掉，只留纸内留白。 */
@@ -1659,7 +1674,7 @@ onUnmounted(() => {
   gap: 8px;
   padding: 7px 13px;
   border-top: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--glass-1);
   font-size: 10.5px;
   color: var(--muted);
   flex-wrap: wrap;
@@ -1706,21 +1721,21 @@ onUnmounted(() => {
   margin: 8px 0;
   padding: 4px 12px;
   border-left: 3px solid var(--blue-line);
-  background: #f8fafd;
+  background: var(--surface);
   color: var(--ink-2);
   font-size: 12.5px;
 }
 .md :deep(code) {
   font-family: var(--mono);
   font-size: 11.5px;
-  background: #f4f3ee;
+  background: var(--line-soft);
   border-radius: 4px;
   padding: 1px 4px;
 }
 .md :deep(table) { border-collapse: collapse; margin: 8px 0; font-size: 12px; width: 100%; }
 .md :deep(th),
 .md :deep(td) { border: 1px solid var(--line-soft); padding: 5px 8px; text-align: left; }
-.md :deep(th) { background: #faf9f5; font-weight: 600; }
+.md :deep(th) { background: var(--surface); font-weight: 600; }
 .md :deep(img) { max-width: 100%; border-radius: 8px; }
 /* KaTeX：行间公式可横向滚动，长公式不撑破预览栏 */
 .md :deep(.katex) { font-size: 1.04em; }
@@ -1728,7 +1743,7 @@ onUnmounted(() => {
 .md :deep(hr) { border: 0; border-top: 1px solid var(--line-soft); margin: 14px 0; }
 .md :deep(.code-wrap) { position: relative; margin: 8px 0; }
 .md :deep(pre) {
-  background: #f7f6f2;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   border-radius: 8px;
   padding: 10px 12px;
@@ -1748,7 +1763,7 @@ onUnmounted(() => {
   padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   font-size: 10px;
   opacity: 0;
@@ -1762,7 +1777,7 @@ onUnmounted(() => {
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(23, 24, 26, 0.32);
+  background: rgba(var(--shadow-color), 0.32);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1783,7 +1798,7 @@ onUnmounted(() => {
 .modal-field { display: flex; flex-direction: column; gap: 5px; }
 .modal-field > span { font-size: 10.5px; color: var(--muted); }
 .nn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; margin-bottom: 11px; }
-.nn-template { margin-top: 14px; border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden; background: #fcfbf7; }
+.nn-template { margin-top: 14px; border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden; background: var(--surface); }
 .nn-template-head { padding: 7px 11px; font-size: 10.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; border-bottom: 1px solid var(--line-soft); }
 .nn-path { padding: 8px 11px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--line-soft); }
 .nn-path code { font-family: var(--mono); color: var(--blue-ink); background: var(--blue-soft); padding: 2px 6px; border-radius: 5px; font-size: 10.5px; }
@@ -1818,16 +1833,16 @@ onUnmounted(() => {
   margin: 0;
   padding: 8px 11px;
   font-size: 11px;
-  background: #f7f6f1;
+  background: var(--surface);
   border-bottom: 1px solid var(--line-soft);
   color: var(--ink-2);
   font-weight: 600;
 }
-.conflict-pane.external h4 { background: #f1f7ff; color: var(--blue-ink); }
+.conflict-pane.external h4 { background: var(--blue-soft); color: var(--blue-ink); }
 .conflict-pane pre {
   margin: 0;
   padding: 11px;
-  background: #fffdf8;
+  background: var(--surface);
   max-height: 260px;
   overflow: auto;
   font-family: var(--mono);
@@ -1848,14 +1863,14 @@ onUnmounted(() => {
   color: #fff;
   box-shadow: 0 1px 2px rgba(208, 59, 59, 0.22);
 }
-.btn.danger:hover { background: #b93232; border-color: #b93232; }
+.btn.danger:hover { background: var(--red); border-color: var(--red); }
 .del-modal { max-width: 460px; }
 .del-modal code {
   font-family: var(--mono);
   font-size: 11.5px;
   padding: 1px 4px;
   border-radius: 4px;
-  background: #f3f1ea;
+  background: var(--surface);
   color: var(--ink-2);
 }
 .del-target {
@@ -1863,7 +1878,7 @@ onUnmounted(() => {
   padding: 10px 12px;
   border: 1px solid var(--line-soft);
   border-radius: 9px;
-  background: #fbfaf6;
+  background: var(--surface);
 }
 .del-name { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 560; color: var(--ink); }
 .del-path {

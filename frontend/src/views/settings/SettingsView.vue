@@ -1784,8 +1784,8 @@ const indexPct = computed(() => {
   font-size: 11.5px;
   color: #5c5951;
   white-space: nowrap;
-  background: rgba(255, 255, 255, 0.55);
-  border: 1px solid rgba(231, 229, 221, 0.7);
+  background: var(--glass-4);
+  border: 1px solid var(--hairline);
   border-radius: 999px;
   padding: 3px 9px;
 }
@@ -1873,7 +1873,7 @@ const indexPct = computed(() => {
   padding: 10px 12px;
   border: 1px solid var(--line-soft);
   border-radius: 9px;
-  background: #fbfaf7;
+  background: var(--surface);
 }
 .loc-head {
   display: flex;
@@ -1897,7 +1897,7 @@ const indexPct = computed(() => {
   font-size: 9.5px;
   font-weight: 600;
   color: var(--muted);
-  background: #f1efe9;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
 }
 .loc-tag.main { color: var(--blue-ink); background: var(--blue-soft); border-color: var(--blue-line); }
@@ -1914,7 +1914,7 @@ const indexPct = computed(() => {
   color: var(--muted);
   cursor: pointer;
 }
-.loc-del:hover { color: var(--red-ink, #b3261e); border-color: var(--line-soft); background: #fff; }
+.loc-del:hover { color: var(--red-ink, #b3261e); border-color: var(--line-soft); background: var(--card); }
 /* 行内「从文件夹中选择」：与删除按钮同尺寸，不抢输入框宽度 */
 .loc-pick {
   flex: none;
@@ -1929,7 +1929,7 @@ const indexPct = computed(() => {
   color: var(--muted);
   cursor: pointer;
 }
-.loc-pick:hover:not(:disabled) { color: var(--blue-ink); border-color: var(--line-soft); background: #fff; }
+.loc-pick:hover:not(:disabled) { color: var(--blue-ink); border-color: var(--line-soft); background: var(--card); }
 .loc-pick:disabled { opacity: 0.4; cursor: default; }
 /* 程序数据库文件位置：输入框 + 选择按钮同行 */
 .db-dir-row { display: flex; gap: 6px; align-items: center; }
@@ -1959,11 +1959,11 @@ const indexPct = computed(() => {
   font-size: 9.5px;
   font-weight: 500;
   color: var(--muted);
-  background: rgba(239, 238, 232, 0.85);
+  background: var(--hairline-soft);
   border-radius: 4px;
   padding: 1px 4px;
 }
-.field-help { margin: 0; font-size: 10.5px; color: #6a675f; line-height: 1.65; }
+.field-help { margin: 0; font-size: 10.5px; color: var(--ink-3); line-height: 1.65; }
 .status-inline { font-size: 9.5px; margin-left: auto; color: var(--muted); }
 .status-inline.ok { color: var(--green-ink); }
 .status-inline.bad { color: var(--amber-ink); }
@@ -1971,23 +1971,23 @@ const indexPct = computed(() => {
 .input {
   width: 100%;
   height: 32px;
-  border: 1px solid rgba(231, 229, 221, 0.95);
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.72);
+  background: var(--glass-4);
   padding: 0 9px;
   font-size: 12.5px;
   color: var(--ink);
   transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
 }
-.input::placeholder { color: #a8a59c; }
+.input::placeholder { color: var(--muted-2); }
 .input:focus {
   outline: none;
   border-color: var(--blue);
-  background: #fff;
+  background: var(--card);
   box-shadow: 0 0 0 3px rgba(42, 120, 214, 0.12);
 }
 .input.mono { font-family: var(--mono); font-size: 11.5px; letter-spacing: -0.1px; }
-.input[readonly] { background: rgba(246, 246, 241, 0.8); color: var(--ink-2); }
+.input[readonly] { background: var(--glass-4); color: var(--ink-2); }
 select.input { padding-right: 26px; cursor: pointer; }
 
 .input-wrap { position: relative; }
@@ -2015,7 +2015,7 @@ select.input { padding-right: 26px; cursor: pointer; }
   align-items: center;
   gap: 4px;
   font-size: 10.5px;
-  color: #6a675f;
+  color: var(--ink-3);
   line-height: 1.5;
 }
 /* 参数提示用 <p> 排版：需要按块换行，且长句要能自然折行 */
@@ -2043,7 +2043,7 @@ p.cfg-hint { margin: 0; }
   margin: 0;
   padding: 7px 9px;
   border-radius: 7px;
-  background: rgba(247, 246, 241, 0.8);
+  background: var(--glass-4);
   font-size: 10.5px;
   color: var(--ink-2);
   line-height: 1.6;
@@ -2062,7 +2062,7 @@ p.cfg-hint { margin: 0; }
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.66);
+  background: var(--glass-4);
   color: var(--ink-2);
   font-size: 11.5px;
   line-height: 1;
@@ -2096,7 +2096,7 @@ p.cfg-hint { margin: 0; }
   padding: 1px 3px;
 }
 .chip.brand.off { opacity: 0.55; border-style: dashed; }
-.chip.brand.off .chip-state { color: var(--muted); background: rgba(239, 238, 232, 0.9); }
+.chip.brand.off .chip-state { color: var(--muted); background: var(--hairline-soft); }
 .chips-empty { font-size: 10.5px; color: var(--muted); }
 
 .chip-input { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 220px; min-width: 180px; }
@@ -2121,7 +2121,7 @@ p.cfg-hint { margin: 0; }
   font-variant-numeric: tabular-nums;
 }
 .index-mini b em { font-style: normal; font-size: 10.5px; font-weight: 500; color: var(--muted); }
-.index-mini span { font-size: 10.5px; color: #6a675f; }
+.index-mini span { font-size: 10.5px; color: var(--ink-3); }
 .index-mini .btn { margin-left: auto; }
 
 .index-progress { display: flex; flex-direction: column; gap: 5px; }
@@ -2134,7 +2134,7 @@ p.cfg-hint { margin: 0; }
 }
 .ip-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ip-head em { font-style: normal; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.ip-bar { height: 5px; border-radius: 99px; background: #e8eaf0; overflow: hidden; }
+.ip-bar { height: 5px; border-radius: 99px; background: var(--line-strong); overflow: hidden; }
 .ip-bar i {
   display: block;
   height: 100%;
@@ -2151,9 +2151,9 @@ p.cfg-hint { margin: 0; }
   padding: 8px 11px;
   margin: 0 2px 8px;
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.42);
+  background: var(--glass-2);
   backdrop-filter: var(--glass-blur);
-  border: 1px solid rgba(231, 229, 221, 0.6);
+  border: 1px solid var(--hairline);
   font-size: 11px;
   color: var(--ink-2);
   line-height: 1.7;
@@ -2169,7 +2169,7 @@ p.cfg-hint { margin: 0; }
   gap: 6px;
   padding: 7px 12px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--glass-5);
   border: 1px solid var(--line);
   box-shadow: var(--shadow-sm);
   font-size: 11.5px;

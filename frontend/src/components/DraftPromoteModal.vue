@@ -153,7 +153,7 @@ async function submit() {
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(23, 24, 26, 0.32);
+  background: rgba(var(--shadow-color), 0.32);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -182,7 +182,7 @@ async function submit() {
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--card);
   font-size: 12.5px;
   color: var(--ink);
   font-family: inherit;

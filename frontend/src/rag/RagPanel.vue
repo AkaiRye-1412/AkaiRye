@@ -14,6 +14,7 @@ import { ragApi, type RagCitation, type RagMessage } from '@/api'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
+import { handleWikiClick } from '@/utils/wikilink'
 import { renderMarkdown } from './md'
 
 const rag = useRagStore()
@@ -271,6 +272,8 @@ function openCitation(g: CitGroup) {
  * 统一在消息列表做事件委托。
  */
 async function onCopyCode(e: MouseEvent) {
+  // wiki 链接 [[笔记]]：站内跳转（同 LiveMarkdown 纸面）
+  if (handleWikiClick(e)) return
   const btn = (e.target as HTMLElement | null)?.closest('.code-copy') as HTMLButtonElement | null
   if (!btn) return
   const codeEl = btn.closest('.code-wrap')?.querySelector('pre')
@@ -592,20 +595,20 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--card);
   font-size: 12.5px;
   color: var(--ink-2);
   text-align: left;
   transition: border-color 0.14s, box-shadow 0.14s;
 }
-.sess-btn:hover:not(:disabled) { border-color: #dcd9cf; }
+.sess-btn:hover:not(:disabled) { border-color: var(--line-strong); }
 .sess-btn.open,
 .sess-btn:focus-visible {
   outline: none;
   border-color: var(--blue-line);
   box-shadow: 0 0 0 3px rgba(42, 120, 214, 0.1);
 }
-.sess-btn:disabled { background: #f8f8f4; color: var(--muted); cursor: not-allowed; }
+.sess-btn:disabled { background: var(--surface); color: var(--muted); cursor: not-allowed; }
 .sess-ic { color: var(--blue); flex: none; }
 .sess-btn:disabled .sess-ic { color: var(--muted); }
 .sess-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -621,7 +624,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   max-height: 260px;
   overflow-y: auto;
   padding: 4px;
-  background: #fff;
+  background: var(--card);
   border: 1px solid var(--line);
   border-radius: 10px;
   box-shadow: var(--shadow-pop);
@@ -643,7 +646,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   text-align: left;
   cursor: pointer;
 }
-.sess-item:hover { background: #f4f3ee; color: var(--ink); }
+.sess-item:hover { background: var(--line-soft); color: var(--ink); }
 .sess-item.active { background: var(--blue-soft); color: var(--blue-ink); }
 .sess-item:focus-visible { outline: 2px solid var(--blue); outline-offset: -1px; }
 .sess-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
@@ -667,7 +670,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   opacity: 0.75;
 }
 .sess-item:hover .sess-del { opacity: 1; }
-.sess-del:hover { background: #fdeaea; color: #c0392b; }
+.sess-del:hover { background: var(--red-soft); color: var(--red); }
 .sess-empty { margin: 0; padding: 8px 7px; font-size: 11.5px; color: var(--muted); }
 
 /* ---- 范围切换 ---- */
@@ -711,8 +714,8 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   backdrop-filter: var(--glass-blur);
 }
 .msg.assistant {
-  background: rgba(255, 255, 255, 0.48);
-  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: var(--glass-3);
+  border: 1px solid var(--glass-2);
   margin-right: 10px;
   border-bottom-left-radius: 4px;
   backdrop-filter: var(--glass-blur);
@@ -771,17 +774,26 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 }
 .md :deep(h1) { font-size: 14px; }
 .md :deep(p) { margin: 4px 0; }
+/* ==高亮==：浏览器默认亮黄在深色主题下太扎眼，走令牌 */
+.md :deep(mark) {
+  background: var(--mark-bg);
+  color: var(--mark-ink);
+  border-radius: 3px;
+  padding: 0 2px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
 .md :deep(ul), .md :deep(ol) { margin: 4px 0; padding-left: 20px; }
 .md :deep(li) { margin: 2px 0; }
 .md :deep(code) {
   font-family: var(--mono);
   font-size: 11.5px;
-  background: #f1f0eb;
+  background: var(--hover);
   border-radius: 4px;
   padding: 1px 4px;
 }
 .md :deep(pre) {
-  background: #f7f6f2;
+  background: var(--surface);
   border: 1px solid var(--line-soft);
   border-radius: 8px;
   padding: 8px 10px;
@@ -804,7 +816,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   padding: 0 7px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.9);
+  background: var(--glass-5);
   color: var(--muted);
   font-family: var(--font);
   font-size: 10.5px;
@@ -817,7 +829,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 .md :deep(.code-copy:hover) {
   color: var(--blue-ink);
   border-color: var(--blue-line);
-  background: #fff;
+  background: var(--card);
 }
 .md :deep(.code-copy.done) {
   color: var(--green-ink);
@@ -828,7 +840,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 .md :deep(.code-copy svg) { width: 11px; height: 11px; flex: none; }
 .md :deep(table) { border-collapse: collapse; margin: 6px 0; font-size: 11.5px; width: 100%; }
 .md :deep(th), .md :deep(td) { border: 1px solid var(--line); padding: 3px 6px; text-align: left; }
-.md :deep(th) { background: #f4f3ee; font-weight: 600; }
+.md :deep(th) { background: var(--line-soft); font-weight: 600; }
 .md :deep(blockquote) {
   border-left: 3px solid var(--blue-line);
   margin: 6px 0;
@@ -854,7 +866,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   padding: 2px 8px;
   border: 1px solid var(--line-soft);
   border-radius: 999px;
-  background: #fff;
+  background: var(--card);
   font-size: 11px;
   color: var(--ink-2);
   transition: border-color 0.14s, background 0.14s, color 0.14s;
@@ -870,7 +882,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   padding: 2px 9px;
   border: 1px solid var(--line-soft);
   border-radius: 999px;
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   font-size: 11px;
   cursor: pointer;
@@ -890,7 +902,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   align-items: flex-end;
   padding: 10px 14px 12px;
   border-top: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.48);
+  background: var(--glass-3);
   backdrop-filter: var(--glass-blur);
   flex: none;
 }
@@ -904,7 +916,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 7px 9px;
-  background: #fff;
+  background: var(--card);
   color: var(--ink);
   transition: border-color 0.14s, box-shadow 0.14s;
 }
@@ -913,6 +925,6 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   border-color: var(--blue-line);
   box-shadow: 0 0 0 3px rgba(42, 120, 214, 0.12);
 }
-.ask-input:disabled { background: #f8f8f4; color: var(--muted); }
+.ask-input:disabled { background: var(--surface); color: var(--muted); }
 .send-btn { height: 34px; flex: none; }
 </style>

@@ -402,9 +402,9 @@ onBeforeUnmount(() => {
 }
 .rp-hero-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .rp-hero-text h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.1px; }
-.rp-hero-text p { margin: 0; font-size: 10.5px; color: #6a675f; line-height: 1.45; }
+.rp-hero-text p { margin: 0; font-size: 10.5px; color: var(--ink-3); line-height: 1.45; }
 .rp-hero-meta { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.rp-meta { font-size: 10.5px; color: #6a675f; white-space: nowrap; }
+.rp-meta { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
 .rp-meta b {
   font-size: 13px;
   font-weight: 650;
@@ -451,7 +451,7 @@ onBeforeUnmount(() => {
   place-items: center;
   flex: none;
 }
-.rp-folder-ic { color: #a6a29a; flex: none; }
+.rp-folder-ic { color: var(--muted-2); flex: none; }
 .rp-name {
   font-size: 14px;
   font-weight: 650;
@@ -467,7 +467,7 @@ onBeforeUnmount(() => {
   gap: 4px;
   font-size: 11px;
   color: var(--ink-2);
-  background: #f2f1ec;
+  background: var(--surface);
   border-radius: 6px;
   padding: 2px 7px;
   white-space: nowrap;
@@ -513,7 +513,7 @@ onBeforeUnmount(() => {
   margin-top: 5px;
   min-width: 0;
 }
-.rp-remote svg { color: #a6a29a; flex: none; }
+.rp-remote svg { color: var(--muted-2); flex: none; }
 .rp-remote-link {
   font-family: var(--mono);
   font-size: 11px;
@@ -541,7 +541,7 @@ onBeforeUnmount(() => {
   gap: 3px;
   padding: 6px 9px;
   border-radius: 8px;
-  background: rgba(247, 246, 242, 0.5);
+  background: var(--hover);
 }
 .rp-metric-label { font-size: 9.5px; color: var(--muted); }
 .rp-metric b {
@@ -572,7 +572,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid rgba(239, 238, 232, 0.7);
+  border-top: 1px solid var(--hairline-soft);
   flex-wrap: wrap;
 }
 .rp-refresh { font-size: 10px; color: var(--muted); }
@@ -580,29 +580,29 @@ onBeforeUnmount(() => {
 /* 仓库卡片操作按钮：把全局 .btn.ghost 的纯白底改成半透明玻璃，与毛玻璃卡片协调、不刺眼 */
 .rp-actions .btn.ghost,
 .rp-hero-meta .btn.ghost {
-  background: rgba(255, 255, 255, 0.42);
-  border-color: rgba(220, 217, 207, 0.7);
+  background: var(--glass-2);
+  border-color: var(--hairline);
   color: var(--ink-2);
 }
 .rp-actions .btn.ghost:hover,
 .rp-hero-meta .btn.ghost:hover {
-  background: rgba(255, 255, 255, 0.6);
-  border-color: #dcd9cf;
+  background: var(--glass-4);
+  border-color: var(--line-strong);
   color: var(--ink);
 }
 .rp-hide {
   width: 29px;
   height: 29px;
-  border: 1px solid rgba(220, 217, 207, 0.7);
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.42);
+  background: var(--glass-2);
   color: var(--ink-2);
   display: inline-grid;
   place-items: center;
   cursor: pointer;
   transition: color 0.12s, background 0.12s, border-color 0.12s;
 }
-.rp-hide:hover { color: var(--ink); background: rgba(255, 255, 255, 0.6); border-color: #dcd9cf; }
+.rp-hide:hover { color: var(--ink); background: var(--glass-4); border-color: var(--line-strong); }
 
 /* ---------------- 隐藏仓库 ---------------- */
 .rp-hidden { overflow: hidden; }
@@ -613,7 +613,7 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 9px 13px;
   border-radius: 8px;
-  background: rgba(250, 240, 220, 0.4);
+  background: var(--amber-soft);
   border: 1px solid var(--amber-line);
   font-size: 11.5px;
   color: var(--amber-ink);
@@ -632,14 +632,14 @@ onBeforeUnmount(() => {
   color: var(--muted);
   cursor: pointer;
 }
-.rp-hidden-toggle:hover { color: var(--ink-2); background: rgba(247, 246, 242, 0.4); }
+.rp-hidden-toggle:hover { color: var(--ink-2); background: var(--hover); }
 .rp-hidden-rows { border-top: 1px solid var(--line-soft); }
 .rp-hidden-row {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 16px;
-  border-bottom: 1px solid rgba(239, 238, 232, 0.7);
+  border-bottom: 1px solid var(--hairline-soft);
 }
 .rp-hidden-row:last-child { border-bottom: 0; }
 .rp-hidden-path {
@@ -660,7 +660,7 @@ onBeforeUnmount(() => {
   margin-left: auto;
   color: var(--green-ink);
   border: 1px solid rgba(98, 176, 118, 0.28);
-  background: rgba(235, 247, 238, 0.55);
+  background: var(--green-soft);
 }
 .rp-restore:hover {
   color: #fff;

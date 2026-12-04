@@ -303,12 +303,123 @@ function expandObsidianImages(text: string): string {
   })
 }
 
+/* ---------------- Obsidian 高亮 ==文字== ---------------- */
+
+/**
+ * `==文字==` → `<mark>文字</mark>`（Obsidian / 少数编辑器的高亮写法，标准 markdown 没有）。
+ *
+ * 规则（每条都是踩过的边界，别随手放宽）：
+ * - 内容首尾必须是**非空白**：`x == y == z` 是普通比较，不该染色；
+ * - 内容里**不许有 `=`**：否则 `=====` 会被吃成 `<mark>=</mark>`；
+ * - 左侧 `=` 前一个字符不能是 `=`：否则 `===` 的尾巴参与匹配（用 `[^=]` 兜，不依赖 lookbehind）；
+ * - 不许换行：高亮不跨段；
+ * - **不进代码块/行内代码**：`` `==x==` `` 是字面量，靠 mapOutsideCode 跳过；
+ * - 放在 extractMath **之后**：`$a==b$` 这类公式已被抽成占位符，不会被当高亮拆坏。
+ *
+ * 换出的 `<mark>` 交给 marked 继续解析，所以 `==**粗体**==` 能同时加粗（与 Obsidian 一致）。
+ */
+const HIGHLIGHT_RE = /(^|[^=])==([^\s=](?:[^\n=]*[^\s=])?)==(?!=)/g
+
+function expandHighlight(text: string): string {
+  if (!text.includes('==')) return text
+  return mapOutsideCode(text, (seg) =>
+    seg.replace(HIGHLIGHT_RE, (_whole, pre: string, body: string) => `${pre}<mark>${body}</mark>`),
+  )
+}
+
+/* ---------------- Obsidian wiki 链接 [[目标]] ---------------- */
+
+/**
+ * `[[目标]]` / `[[目标|别名]]` / `[[目标#小节]]` → `<a class="md-wiki" data-wiki=…>`。
+ *
+ * 只出标签不带 href：渲染是纯函数，不知道这条链接指向哪篇笔记，解析与跳转
+ * 放在 `utils/wikilink.ts`（点击时用现成的笔记列表接口匹配路径）。
+ *
+ * - `(?<!!)` 排除 `![[…]]`：那是嵌入，图片版已由 expandObsidianImages 转成 `<img>`，
+ *   非图片的嵌入暂原样保留，不在这里改成链接；
+ * - 用 lookbehind 而不是 `(^|[^!])` 消费前缀：否则 `[[a]][[b]]` 挨着写时第二个匹配不上；
+ * - 内容不许换行、长度上限 300，防止一个漏写的 `[[` 把后面整篇吞掉。
+ */
+const WIKI_LINK_RE = /(?<!!)\[\[([^[\]\n]{1,300})\]\]/g
+
+function expandWikiLinks(text: string): string {
+  if (!text.includes('[[')) return text
+  return mapOutsideCode(text, (seg) =>
+    seg.replace(WIKI_LINK_RE, (whole, raw: string) => {
+      const [head, ...aliasParts] = raw.split('|')
+      const alias = aliasParts.join('|').trim()
+      const [targetRaw, ...anchorParts] = head.split('#')
+      const target = targetRaw.trim()
+      const anchor = anchorParts.join('#').trim()
+      if (!target && !anchor) return whole // `[[|]]` 这种空壳：留着字面量
+      // 有别名用别名；否则 `目标 › 小节`，与观察到的 Obsidian 显示一致
+      const label = alias || (target && anchor ? `${target} › ${anchor}` : target || anchor)
+      const anchorAttr = anchor ? ` data-wiki-anchor="${attrEscape(anchor)}"` : ''
+      return `<a class="md-wiki" data-wiki="${attrEscape(target)}"${anchorAttr}>${attrEscape(label)}</a>`
+    }),
+  )
+}
+
+/* ---------------- Obsidian 上下标 H~2~O / X^2^ ---------------- */
+
+/**
+ * `H~2~O` → `<sub>2</sub>`、`X^2^` → `<sup>2</sup>`（Obsidian 扩展语法，标准 markdown 没有）。
+ *
+ * 两条最容易踩的边界：
+ * - `~` 不能吃掉 GFM 删除线 `~~文字~~`：要求前一个字符不是 `~`、闭 `~` 后面也不能跟 `~`，
+ *   于是 `~~x~~` 在这条规则上两边都不成立；
+ * - `^` 在公式里是幂运算符，但 `$…$` 在此前已抽成占位符，`$x^2$` 不会被当上标；
+ *   而 `2^32` 这种没有配对 `^` 的写法天然不匹配。
+ *
+ * 其余：内容首尾必须非空白（`a ^ b ^ c` 是普通文本）、不许换行、不许再含同类符号；
+ * 代码块与行内代码由 mapOutsideCode 跳过（`a~b~c` 在代码里是字面量）。
+ *
+ * 换出的 `<sub>`/`<sup>` 交给 marked 继续解析，所以 `H~**2**~O` 能同时加粗。
+ */
+const SUB_RE = /(^|[^~])~([^\s~](?:[^~\n]*[^\s~])?)~(?!~)/g
+const SUP_RE = /(^|[^^])\^([^\s^](?:[^^\n]*[^\s^])?)\^(?!\^)/g
+
+function expandSubSup(text: string): string {
+  if (!text.includes('~') && !text.includes('^')) return text
+  return mapOutsideCode(text, (seg) =>
+    seg
+      .replace(SUB_RE, (_whole, pre: string, body: string) => `${pre}<sub>${body}</sub>`)
+      .replace(SUP_RE, (_whole, pre: string, body: string) => `${pre}<sup>${body}</sup>`),
+  )
+}
+
+/* ---------------- Obsidian 标签 #标签 ---------------- */
+
+/**
+ * `#标签` → `<span class="md-tag">#标签</span>`。
+ *
+ * 判定条件（宽一点就会误伤，逐条卡住）：
+ * - 前面必须是**行首或空白/括号/引用符**：排除 `a#b`、URL 里的 `/#/path`、`&#39;`；
+ * - `#` 后**紧跟**内容（不许有空格）：`# 标题`、`## 二级标题` 天然被排除；
+ * - 内容**不能是纯数字**：`#1`、`#2 号线` 是编号；`#3D打印` 这种带字母的照收；
+ * - 只含字母（含中文）、数字、`_`、`-`、`/`，遇到中文标点、逗号、括号即停；
+ * - 代码里的 `#include`、`#fff` 由 mapOutsideCode 跳过。
+ *
+ * 同时把带 `m` 标志打开：`^` 要能匹配**每一行**行首，否则行首标签全漏。
+ */
+const TAG_RE = /(^|[\s\u3000(（[【>])#([\p{L}\p{N}_/-]*[\p{L}_/-][\p{L}\p{N}_/-]*)/gmu
+
+function expandTags(text: string): string {
+  if (!text.includes('#')) return text
+  return mapOutsideCode(text, (seg) =>
+    seg.replace(TAG_RE, (_whole, pre: string, name: string) => `${pre}<span class="md-tag">#${name}</span>`),
+  )
+}
+
 export function renderMarkdown(text: string): string {
   if (!text) return ''
   bindCheckboxHook()
   const expanded = expandObsidianImages(text)
   const { text: stashed, math } = extractMath(expanded)
-  const html = marked.parse(stashed, { async: false })
+  // 顺序有讲究：标签放最后，否则 `==看这个 #标签==` 里 span 的 class= 会把高亮内容
+  // 判定成「含 = 的普通文本」而不染色
+  const withLinks = expandTags(expandHighlight(expandSubSup(expandWikiLinks(stashed))))
+  const html = marked.parse(withLinks, { async: false })
   const safe = DOMPurify.sanitize(rewriteLocalImages(html), {
     // 注意：input 不能整类禁掉，否则任务清单复选框会被削成空白（见 bindCheckboxHook）
     FORBID_TAGS: ['style', 'script', 'iframe', 'form'],
