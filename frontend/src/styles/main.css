@@ -96,16 +96,22 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --surface: #16181d;
-  --card: #1e2127;
+  /* 面（surface）/ 卡（card）也改成半透明：深色下原本是实心 hex，
+     壁纸只能从 .card 的 --glass 透出来，表单、列表、浮层这些用 surface/card
+     的地方仍是死板的深色块，整块界面就「糊」成一片。留 .55/.62 的浓度，
+     既能透出壁纸，又不用给每个浮层单独加 backdrop。 */
+  --surface: rgba(22, 24, 29, 0.55);
+  --card: rgba(28, 31, 38, 0.62);
   --line: #2c2f36;
   --line-soft: #25282f;
   --line-strong: #3b3f47;
   --ink: #e9e8e3;
-  --ink-2: #b4b2ac;
-  --ink-3: #9b988f;
-  --muted: #85827a;
-  --muted-2: #6b6961;
+  --ink-2: #c6c4be;
+  /* 全透明模式下二级/三级文字直接压在壁纸上，原来的 #9b988f / #85827a 太暗，
+     侧栏未选中项、卡片副标题、图表刻度几乎读不出来，整体提亮一档。 */
+  --ink-3: #b6b3aa;
+  --muted: #a19e95;
+  --muted-2: #85827a;
   --hover: var(--glass-1);
   --paper: #1b1e24;
 
@@ -136,26 +142,31 @@
   --bg: #0e1013;
   --panel-bg: #1a1d23;
 
-  --glass: rgba(28, 31, 37, 0.55);
-  --glass-strong: rgba(30, 33, 40, 0.72);
-  /* 1~2 档是叠在已有底上的「微高光」（hover / 次级块），深色下保持白色低透明度；
-     3~5 档被当成「面」用（卡片、浮层、输入框），必须换深色半透明，
-     否则亮壁纸会透上来，深色主题里出现一块块发白的卡。 */
+  /* 全透明模式（2026-12-05 第二轮）：面板不再压暗，只留一层几乎看不见的高光。
+     暗度改由壁纸自己承担（brightness .50 + 蒙层 .42），否则侧栏/卡片就会像
+     一块块灰色板子盖在图上——用户要的是「图整幅可见，只剩信息」。
+     只有浮层/输入框（--glass-5、--card、--surface）保留实底，否则弹层里读不了字。 */
+  --glass: rgba(255, 255, 255, 0.045);
+  --glass-strong: rgba(255, 255, 255, 0.06);
+  --glass-blur: blur(10px) saturate(1.15);
+  /* 1~2 档是叠在已有底上的「微高光」（hover / 次级块）；3~4 档当「面」用，
+     全透明模式下也只留淡白高光，不再铺深色。 */
   --glass-1: rgba(255, 255, 255, 0.05);
   --glass-2: rgba(255, 255, 255, 0.07);
-  --glass-3: rgba(26, 29, 34, 0.55);
-  --glass-4: rgba(28, 31, 37, 0.65);
-  --glass-5: rgba(30, 33, 40, 0.88);
+  --glass-3: rgba(255, 255, 255, 0.05);
+  --glass-4: rgba(255, 255, 255, 0.075);
+  /* 5 档给浮层/输入框：这些必须能读字，保留深色实底 */
+  --glass-5: rgba(24, 27, 33, 0.72);
 
-  --hairline: rgba(255, 255, 255, 0.10);
-  --hairline-soft: rgba(255, 255, 255, 0.07);
+  --hairline: rgba(255, 255, 255, 0.12);
+  --hairline-soft: rgba(255, 255, 255, 0.08);
   --shadow-color: 0, 0, 0;
 
   --scrim-rgb: 10, 12, 15;
-  --wallpaper-veil: 0.55;
-  --wallpaper-brightness: 0.34;
-  --wallpaper-saturate: 0.55;
-  --sidebar-bg: rgba(16, 18, 22, 0.55);
+  --wallpaper-veil: 0.36;
+  --wallpaper-brightness: 0.58;
+  --wallpaper-saturate: 0.80;
+  --sidebar-bg: rgba(255, 255, 255, 0.03);
 }
 
 * { box-sizing: border-box; }
@@ -209,6 +220,13 @@ a { color: inherit; text-decoration: none; }
   );
 }
 
+/* 全透明模式下个人信息卡也不铺底色：只留描边，头像本身就是白底照片，
+   再叠一层白高光会像一块灰白板子贴在壁纸上 */
+:root[data-theme='dark'] .profile-card {
+  background: transparent;
+  box-shadow: none;
+}
+
 /* ================= 外壳布局 ================= */
 .app { display: flex; height: 100vh; min-width: 0; }
 
@@ -239,7 +257,7 @@ a { color: inherit; text-decoration: none; }
     145deg,
     var(--glass-3) 0%,
     var(--glass-2) 56%,
-    rgba(247, 245, 255, 0.38) 100%
+    var(--glass-1) 100%
   );
   border: 1px solid var(--hairline);
   box-shadow: 0 10px 24px rgba(75, 68, 120, 0.07), inset 0 1px 0 var(--glass-4);
@@ -331,7 +349,7 @@ a { color: inherit; text-decoration: none; }
   border: 0;
   background: transparent;
   border-radius: 9px;
-  color: #5b5850;
+  color: var(--ink-2);
   font-size: 14px;
   font-weight: 500;
   letter-spacing: 0.1px;
@@ -348,7 +366,7 @@ a { color: inherit; text-decoration: none; }
 .nav-sep { height: 1px; background: var(--line-soft); margin: 8px 6px; }
 /* 工具类导航（存量整理 / PDF 手册）仍比主项弱一级，但已从 #6e6c65 提到 ink-2，
    因为侧栏只有 0.26 白，压在壁纸上再浅就读不出来了 */
-.nav-util { color: #6e6b63; }
+.nav-util { color: var(--ink-3); }
 /* 「本周整理」是个动作型入口（点了就生成），与页面链接同款外观 */
 .nav-action { cursor: pointer; font-family: inherit; }
 .nav-action:disabled { cursor: progress; opacity: 0.75; }
@@ -455,7 +473,7 @@ a { color: inherit; text-decoration: none; }
   min-width: 300px;
   border-left: 1px solid var(--hairline);
   /* 知识助手是长时间阅读/输入的表面，比卡片再实一点：底图深色区透过来会让面板发灰显脏 */
-  background: var(--glass-3);
+  background: var(--glass-strong);
   backdrop-filter: var(--glass-blur);
   display: flex;
   min-height: 0;
