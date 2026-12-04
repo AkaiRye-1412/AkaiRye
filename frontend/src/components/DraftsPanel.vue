@@ -481,4 +481,10 @@ async function onPromoted(note: Record<string, any>) {
   flex-direction: column;
   padding: 10px 12px 12px;
 }
+/* 浅色下纸面字号 +0.5px（用户 2026-12-05 要求「草稿箱字体也加黑些」）：
+   这栏只有 384px 宽，13.5px / 行高 1.85 的正文在同屏里看着比笔记页更散更淡；
+   字号提一档比单纯调颜色更管用。深色不动。 */
+:root[data-theme='light'] .draft-body :deep(.live-md) {
+  font-size: 14px;
+}
 </style>
