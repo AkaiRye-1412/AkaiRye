@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { eventsSocket } from '@/api/ws'
+import { weeklyApi } from '@/api'
 import { useConfigStore } from '@/stores/config'
 import { useDraftsStore } from '@/stores/drafts'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
@@ -41,7 +42,6 @@ const NAV_UTIL = [
   { to: '/cleanup', label: '存量整理', icon: 'scissors', name: 'cleanup' },
   { to: '/pdf', label: 'PDF 手册', icon: 'file', name: 'pdf' },
 ]
-
 const PAGE_NAMES: Record<string, string> = {
   home: '首页台面',
   notes: '售后笔记',
@@ -76,6 +76,31 @@ function openDock(which: 'rag' | 'drafts') {
     drafts.panelOpen = true
   }
 }
+/**
+ * 本周整理（侧栏工具项）：扫本周一到周日的日期小节 → 写 txt 进草稿箱 →
+ * 直接把草稿箱面板切到这份文件上。没有记录也会生成，落一行「无记录」方便对照。
+ */
+const weeklyBusy = ref(false)
+
+async function runWeeklyDigest() {
+  if (weeklyBusy.value) return
+  weeklyBusy.value = true
+  try {
+    const r = await weeklyApi.digest()
+    await drafts.openDocument(r.path)
+    ui.toast(
+      'success',
+      r.count
+        ? `本周整理已生成：${r.count} 条记录 · ${r.customers.length} 位客户`
+        : '本周还没有日期小节记录，已生成空白整理稿',
+    )
+  } catch (e) {
+    ui.toast('error', (e as Error).message || '本周整理生成失败')
+  } finally {
+    weeklyBusy.value = false
+  }
+}
+
 watch(
   () => rag.panelOpen,
   (open) => {
@@ -255,6 +280,17 @@ watch(
           <span class="nav-ic"><Icon :name="item.icon" :size="16" /></span>
           <span class="nav-label">{{ item.label }}</span>
         </router-link>
+        <!-- 本周整理：不是页面，点一下直接生成 txt 并展开草稿箱 -->
+        <button
+          class="nav-item nav-util nav-action"
+          :class="{ 'nav-busy': weeklyBusy }"
+          :disabled="weeklyBusy"
+          title="检索本周售后笔记，生成 txt 整理稿并在草稿箱打开"
+          @click="runWeeklyDigest"
+        >
+          <span class="nav-ic"><Icon name="sparkle" :size="16" /></span>
+          <span class="nav-label">{{ weeklyBusy ? '整理中…' : '本周整理' }}</span>
+        </button>
       </nav>
 
       <div class="sidebar-foot">

@@ -729,11 +729,11 @@ const newContentPreview = computed(() => {
     '',
     '## 现象',
     '',
-    '## 排查步骤',
+    '## 排查',
     '',
-    '## 注意：',
+    '## 处理',
     '',
-    '## 后续：',
+    '## 待跟进',
     '',
   ].join('\n')
 })
@@ -1568,21 +1568,26 @@ onUnmounted(() => {
 }
 .nf-empty { font-size: 10.5px; color: var(--muted); }
 
-.editor-card { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; overflow: hidden; }
+/* 编辑卡整体改成与知识助手气泡同款的玻璃底（--glass-strong = rgba(255,255,255,.48)）：
+   原来内部 editor-area 是纯白 #fff，把卡片本身的玻璃感盖掉了，看起来像一张实心纸。 */
+.editor-card {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; overflow: hidden;
+  background: var(--glass-strong);
+}
 .editor-toolbar {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 13px;
   border-bottom: 1px solid var(--line-soft);
-  background: #fcfcfa;
+  background: rgba(255, 255, 255, 0.24);
   flex-wrap: wrap;
   flex: none;
 }
 .editor-tools { display: flex; gap: 4px; }
 .editor-meta { margin-left: auto; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* 右栏内容区：单栏，靠 toolbar 上的「预览 / 编辑」切换，不再在栏内再分左右 */
-.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; position: relative; }
+.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: transparent; position: relative; }
 /* 图片上传中的轻提示：不挡住可编辑区，只说明"没卡住" */
 .editor-busy {
   position: absolute;
@@ -1632,7 +1637,7 @@ onUnmounted(() => {
   font-size: 12.6px;
   line-height: 1.9;
   color: #24262b;
-  background: #fffefb;
+  background: transparent;
   tab-size: 2;
   min-height: 0;
 }
@@ -1654,7 +1659,7 @@ onUnmounted(() => {
   gap: 8px;
   padding: 7px 13px;
   border-top: 1px solid var(--line-soft);
-  background: #fbfaf7;
+  background: rgba(255, 255, 255, 0.24);
   font-size: 10.5px;
   color: var(--muted);
   flex-wrap: wrap;

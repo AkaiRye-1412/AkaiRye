@@ -4,6 +4,8 @@
 - 文件位置见 `paths.draft_roots`（设置页「草稿箱索引位置」）；留空则落在
   「个人笔记索引位置」第 1 个目录下的 `草稿箱/` 子目录（vault.draft_dir）；
 - 每条速记一个 .md，纯正文、不带 frontmatter（大纸风格，第一行即标题）；
+- 例外：`本周整理 YYYY-MM-DD.txt` 这类自动生成的纯文本也放在这里，只读展示为主，
+  保存时写回原文件、不按标题改名（见 save_draft）；
 - 文件名跟着纸上的**一级标题**走：`# 本地部署` → `本地部署2026-11-28.md`，每次
   自动保存后都会重新对齐（标题没写/被删就保持原名，不会退回到时间戳名字）；
 - 刻意**不**写 note_file、不触发索引：草稿是写到一半的纸，不该混进个人笔记
@@ -63,7 +65,11 @@ def _draft_root(conn) -> Path:
 
 
 def _safe_draft(conn, path: str) -> Path:
-    """只允许草稿箱目录内的 .md（防目录穿越）。"""
+    """只允许草稿箱目录内的 .md / .txt（防目录穿越）。
+
+    .txt 是「本周整理」这类自动生成的纯文本：无头部、无一级标题，改名规则不适用，
+    但同样要能列出、能打开、能改（改完写回同一个文件，不改名）。
+    """
     root = _draft_root(conn)
     p = Path(path)
     target = p.resolve() if p.is_absolute() else (root / path).resolve()
@@ -72,10 +78,10 @@ def _safe_draft(conn, path: str) -> Path:
             status_code=400,
             detail={"code": "path_outside_root", "message": "路径越出草稿箱目录"},
         )
-    if target.suffix.lower() != ".md":
+    if target.suffix.lower() not in (".md", ".txt"):
         raise HTTPException(
             status_code=400,
-            detail={"code": "bad_request", "message": "草稿必须是 .md 文件"},
+            detail={"code": "bad_request", "message": "草稿必须是 .md 或 .txt 文件"},
         )
     return target
 
@@ -151,7 +157,7 @@ def list_drafts(conn: Connection = Depends(get_db)) -> list[dict]:
     if not root.is_dir():
         return []
     out: list[dict] = []
-    for p in root.glob("*.md"):
+    for p in [*root.glob("*.md"), *root.glob("*.txt")]:
         try:
             text = p.read_bytes().decode("utf-8", errors="replace")
             out.append(_row(p, text))
@@ -262,7 +268,9 @@ def save_draft(body: SaveDraftBody, conn: Connection = Depends(get_db)) -> dict:
         )
     # 以字节写入，避免 Windows 的 \r\n 翻译在反复保存时累积成 \r\r\n
     target.write_bytes(body.content.encode("utf-8"))
-    target = _rename_by_heading(target.parent, target, body.content)
+    # .txt 是自动生成的整理稿：文件名固定（本周整理 2026-12-04.txt），不按标题改名
+    if target.suffix.lower() == ".md":
+        target = _rename_by_heading(target.parent, target, body.content)
     return _row(target, body.content)
 
 

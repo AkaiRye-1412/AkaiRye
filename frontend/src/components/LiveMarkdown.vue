@@ -601,9 +601,12 @@ defineExpose({ focus, focusText })
   overflow: auto;
   width: 100%;
   position: relative;
-  border: 1px solid rgba(231, 229, 221, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.45);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.86);
+  /* 与知识助手气泡同款：--glass-strong = rgba(255,255,255,.48) + 背景模糊，
+     壁纸透一点上来，纸面不再是一块实心白 */
+  background: var(--glass-strong, rgba(255, 255, 255, 0.48));
+  backdrop-filter: var(--glass-blur, blur(22px));
   /* 底部留白：纸面最后一行不该被钉在边框上。这块高度进入滚动区（不占可视区），
      写到最后一行时仍可继续往下滚，让光标离开底边；点这块空白落到最后一段继续写。 */
   padding: 14px 16px max(22px, 45vh);

@@ -34,6 +34,8 @@ export const useDraftsStore = defineStore('drafts', () => {
   let applying = false
   /** 本次展开后用户是否已经动过笔：加载慢于输入时，不能拿旧草稿覆盖刚写的字 */
   let touched = false
+  /** 外部指定「展开后要看哪张纸」（本周整理生成完直接切过去） */
+  let pendingPath: string | null = null
   let timer: number | null = null
   let booted = false
 
@@ -165,6 +167,14 @@ export const useDraftsStore = defineStore('drafts', () => {
     touched = false
     loading.value = true
     try {
+      // 外部点名要看某一张（本周整理刚生成的 txt）：优先于「上次那张」的逻辑
+      if (pendingPath) {
+        const want = pendingPath
+        pendingPath = null
+        await load(want)
+        booted = true
+        return
+      }
       const list = await refreshList()
       // 列表请求还没回来，用户已经在纸上写字了：保留他写的内容，别用旧草稿盖掉
       if (touched) return
@@ -213,6 +223,20 @@ export const useDraftsStore = defineStore('drafts', () => {
   }
 
   /**
+   * 打开指定的一张纸（本周整理生成完调用）。
+   * 面板关着时只记下路径，由挂载后的 openPanel 直接加载它——否则会先闪一下「上次那张」
+   * 再跳过来；面板已开着就直接切过去（切换前会把当前这张存好）。
+   */
+  async function openDocument(path: string) {
+    if (panelOpen.value) {
+      await switchTo(path)
+      return
+    }
+    pendingPath = path
+    panelOpen.value = true
+  }
+
+  /**
    * 草稿箱位置被改了（设置页「草稿箱索引位置」保存后）：
    * 先把当前纸存回旧位置，再换一张空白纸 + 重拉列表。
    * 不这么做的话，面板还拿着旧路径，之后每次写盘都会被后端拒掉。
@@ -253,6 +277,7 @@ export const useDraftsStore = defineStore('drafts', () => {
     booted: () => booted,
     openPanel,
     closePanel,
+    openDocument,
     newSheet,
     switchTo,
     relocate,

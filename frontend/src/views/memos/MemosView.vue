@@ -1138,14 +1138,16 @@ onUnmounted(() => {
 .tag-x:hover { background: var(--red-soft); color: var(--red); }
 
 /* ==================== 阅读 / 编辑卡 ==================== */
-.editor-card { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 300px; overflow: hidden; }
+/* 与知识助手气泡同款玻璃底（--glass-strong = rgba(255,255,255,.48)），
+   内部编辑器一律透明，避免纯白把卡片玻璃感盖掉 */
+.editor-card { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 300px; overflow: hidden; background: var(--glass-strong); }
 .editor-toolbar {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 13px;
   border-bottom: 1px solid var(--line-soft);
-  background: #fcfcfa;
+  background: rgba(255, 255, 255, 0.24);
   flex-wrap: wrap;
   flex: none;
 }
@@ -1174,7 +1176,7 @@ onUnmounted(() => {
 .pane-switch button.active { background: #eef4fb; color: #2f6fb3; }
 .pane-switch button:not(.active):hover { background: #f6f5f1; color: #3a3f47; }
 
-.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: #fff; position: relative; }
+.editor-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: transparent; position: relative; }
 /* 实时纸面（LiveMarkdown）：抹掉组件自带的边框/白底，避免卡片里再套一层框 */
 .editor-area :deep(.live-md) {
   border: 0;
@@ -1195,7 +1197,7 @@ onUnmounted(() => {
   font-size: 12.6px;
   line-height: 1.9;
   color: #24262b;
-  background: #fffefb;
+  background: transparent;
   tab-size: 2;
   min-height: 0;
 }
@@ -1207,7 +1209,7 @@ onUnmounted(() => {
   gap: 8px;
   padding: 7px 13px;
   border-top: 1px solid var(--line-soft);
-  background: #fbfaf7;
+  background: rgba(255, 255, 255, 0.24);
   font-size: 10.5px;
   color: var(--muted);
   flex-wrap: wrap;

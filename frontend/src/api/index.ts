@@ -202,6 +202,25 @@ export const draftsApi = {
     ),
 }
 
+export interface WeeklyDigest {
+  /** 草稿箱里的 txt 绝对路径 */
+  path: string
+  content: string
+  updated_at: string
+  /** 本周日期小节条数 */
+  count: number
+  /** 涉及的客户（去重） */
+  customers: string[]
+  days: number
+}
+
+export const weeklyApi = {
+  /** 只生成不落盘：口径排查用 */
+  preview: () => http.get<WeeklyDigest>('/api/weekly/digest'),
+  /** 生成并写入草稿箱（固定名「本周整理 YYYY-MM-DD.txt」，同日覆盖） */
+  digest: () => http.post<WeeklyDigest>('/api/weekly/digest'),
+}
+
 export interface RagCitation {
   seq: number
   source_type: 'note' | 'manual'

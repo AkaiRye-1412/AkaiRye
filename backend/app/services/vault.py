@@ -275,9 +275,9 @@ def new_note_template(customer: str, project_name: str, start_date: str) -> str:
         "> 售后支持卡片 |\n"
         "## 配置\n\n"
         "## 现象\n\n"
-        "## 排查步骤\n\n"
-        "## 注意：\n\n"
-        "## 后续：\n"
+        "## 排查\n\n"
+        "## 处理\n\n"
+        "## 待跟进\n"
     )
     return serialize_frontmatter(fields, body)
 
@@ -922,8 +922,8 @@ def promote_draft(conn, draft_path: str, title: str, folder: str) -> dict:
     src = p.resolve() if p.is_absolute() else (root / draft_path).resolve()
     if not src.is_relative_to(root):
         raise PathOutsideRoot(str(src))
-    if src.suffix.lower() != ".md":
-        raise ValueError("草稿必须是 .md 文件")
+    if src.suffix.lower() not in (".md", ".txt"):
+        raise ValueError("草稿必须是 .md 或 .txt 文件")
     if not src.is_file():
         raise FileNotFoundError(draft_path)
 

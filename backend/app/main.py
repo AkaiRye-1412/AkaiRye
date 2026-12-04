@@ -30,6 +30,7 @@ from app.api import (
     system,
     terminal,
     translate,
+    weekly,
 )
 from app.core import paths
 from app.core.config import runtime
@@ -200,6 +201,7 @@ def create_app() -> FastAPI:
     app.include_router(pdf.router)
     app.include_router(rag.router)
     app.include_router(translate.router)
+    app.include_router(weekly.router)  # /api/weekly（本周整理 → 草稿箱 txt）
     app.include_router(cleanup.router)
     app.include_router(backups.router)
     app.include_router(terminal.router)
