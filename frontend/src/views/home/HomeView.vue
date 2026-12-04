@@ -52,13 +52,14 @@ interface FollowUp {
 type Range = 'month' | '30d' | '6m'
 
 const RANGES: { key: Range; label: string }[] = [
-  { key: 'month', label: '本月' },
+  { key: 'month', label: '本周' },
   { key: '30d', label: '近 30 天' },
   { key: '6m', label: '近 6 月' },
 ]
+// range 键沿用 month/30d/6m（后端 API 契约），显示粒度：本周与近 30 天按天、近 6 月按月
 const RANGE_TITLE: Record<Range, string> = {
-  month: '本月 · 按周',
-  '30d': '近 5 周 · 按周',
+  month: '本周 · 按天',
+  '30d': '近 30 天 · 按天',
   '6m': '近 6 月 · 按月',
 }
 
@@ -67,7 +68,7 @@ const summary = ref<Awaited<ReturnType<typeof dashboardApi.summary>> | null>(nul
 const followUps = ref<FollowUp[]>([])
 const projects = ref<ProjectRow[]>([])
 const range = ref<Range>('month')
-const trendSeries = ref<{ bucket: string; count: number }[]>([])
+const trendSeries = ref<{ bucket: string; count: number; weekday?: string }[]>([])
 const trendTotal = ref(0)
 const projectFilter = ref<'active' | 'archived'>('active')
 const expanded = ref<Record<string, boolean>>({}) // 客户分组默认折叠（空表 = 全收起），点标题行才铺开
@@ -351,9 +352,11 @@ function renderTrend() {
   }
   const values = trendSeries.value.map((x) => x.count)
   const last = values.length - 1
+  // 按天视图（本周 5~7 个点）足够宽，标签拆两行「12-04 / 周五」；近 30 天点太密，交给 hideOverlap
+  const dense = trendSeries.value.length > 8
   trendChart.setOption(
     {
-      grid: { left: 34, right: 14, top: 26, bottom: 24 },
+      grid: { left: 34, right: 14, top: 26, bottom: dense ? 24 : 34 },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
@@ -362,7 +365,12 @@ function renderTrend() {
         textStyle: { color: '#f7f7f3', fontSize: 11 },
         formatter: (ps: any) => {
           const p = ps[0]
-          return `${p.name}<br/>新增售后记录：<b>${p.value}</b> 条`
+          const item = trendSeries.value[p.dataIndex]
+          const head = item?.weekday ? `${p.name} ${item.weekday}` : p.name
+          // 按天：柱高 = 当天更新了几篇笔记；按月：柱高 = 该月累计更新次数
+          return item?.weekday
+            ? `${head}<br/>更新笔记：<b>${p.value}</b> 篇`
+            : `${head}<br/>更新次数：<b>${p.value}</b> 次`
         },
       },
       xAxis: {
@@ -373,15 +381,21 @@ function renderTrend() {
         axisLabel: {
           fontSize: 10,
           color: '#8b8880',
-          interval: 0,
+          interval: dense ? 'auto' : 0,
           hideOverlap: true,
-          formatter: (v: string) => bucketLabel(v),
+          formatter: (v: string, i: number) => {
+            const w = trendSeries.value[i]?.weekday
+            return w && !dense ? `${v}\n${w}` : bucketLabel(v)
+          },
         },
       },
       yAxis: {
         type: 'value',
         minInterval: 1,
         splitNumber: 4,
+        name: dense ? '' : '篇',
+        nameGap: 12,
+        nameTextStyle: { fontSize: 10, color: '#827e75' },
         splitLine: { lineStyle: { color: '#e9e7df' } },
         axisLabel: { fontSize: 10, color: '#827e75' },
       },
@@ -523,8 +537,8 @@ onBeforeUnmount(() => {
           <div class="chart-card">
             <div class="chart-head">
               <div>
-                <h3>新增售后记录</h3>
-                <span>{{ RANGE_TITLE[range] }} · 共 {{ trendTotal }} 条</span>
+                <h3>售后笔记更新次数</h3>
+                <span>{{ RANGE_TITLE[range] }} · 共 {{ trendTotal }} 次</span>
               </div>
               <button v-if="!trendTotal && range !== '6m'" class="link-btn" @click="range = '6m'">
                 切到近 6 月 →
@@ -532,7 +546,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="trend-box">
               <div ref="trendEl" class="trend-wrap" />
-              <div v-if="!trendTotal" class="chart-empty">该区间暂无新增记录</div>
+              <div v-if="!trendTotal" class="chart-empty">该区间暂无更新</div>
             </div>
           </div>
 

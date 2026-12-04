@@ -2,7 +2,7 @@
 
 依据：
 - 04 文档 3.3：/api/dashboard/summary、trend、follow-ups；
-- FR-DASH-01 进度（进行中/已归档/待跟进）、FR-DASH-02 趋势（按周/月）、FR-DASH-03 客户分布 Top N、
+- FR-DASH-01 进度（进行中/已归档/待跟进）、FR-DASH-02 趋势（按天/按月）、FR-DASH-03 客户分布 Top N、
   FR-DASH-04 时效（超阈值项目/平均处理天数）、FR-DASH-05 三档（month/30d/6m，Q-06）、
   FR-DASH-06 待跟进规则（active 且最近更新超 follow_up_days，阈值可配置）、FR-DASH-07 数据来源；
 - 缓存策略：以 note_file 数据指纹（行数 + 最新 scanned_at）+ follow_up_days 组成 key，
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from datetime import date, timedelta
 from pathlib import Path
@@ -57,7 +58,8 @@ def _get_or_compute(conn):
             if not Path(r["path"]).is_absolute()
         ]
         summary = _compute_summary(rows, follow_up_days)
-        trend = {r: _compute_trend(rows, r, today=date.today()) for r in ("month", "30d", "6m")}
+        events = _update_events(conn, rows)  # 三档共用一次解析，避免重复读文件
+        trend = {r: _compute_trend(events, r, today=date.today()) for r in ("month", "30d", "6m")}
         _cache["fingerprint"] = fp
         _cache["summary"] = summary
         _cache["trend"] = trend
@@ -158,27 +160,64 @@ def _week_start(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
-def _compute_trend(rows: list[dict], range_: str, today: date) -> dict:
-    """FR-DASH-02/05：month 本月按周；30d 近 5 周按周；6m 近 6 月按月（原型口径）。
+# 正文里的日期小节：`## 2026-12-02 新问题标题`（模板 insertToday 写入的形态），三级标题也认
+_HEADING_DATE_RE = re.compile(r"(?m)^#{2,3}[ \t]+(\d{4}-\d{2}-\d{2})")
 
-    新增记录口径：按头部 start_date 落桶（"新增售后记录" = 该记录开始处理的日期）。
+
+def _update_events(conn, rows: list[dict]) -> list[date]:
+    """售后笔记的「更新事件」：创建日 1 次 + 正文每个日期小节 1 次。
+
+    口径（2026-12-04 用户定义）：12/1 建项目算一次、12/2 追加「新问题」算一次、12/4 再追加又算一次。
+    同一篇笔记同一天出现多次只算一次（当天动过这篇笔记），不同笔记各自计。
     """
-    points = [(_parse_date(r["start_date"]),) for r in rows]
-    starts = [p[0] for p in points if p[0] is not None]
+    from app.services import vault
 
+    events: list[date] = []
+    for r in rows:
+        days: set[date] = set()
+        start = _parse_date(r.get("start_date"))
+        if start is not None:
+            days.add(start)
+        try:
+            text = vault.resolve_note_abs(conn, r["path"]).read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            text = ""
+        if text:
+            _fields, body, _ok, _missing = vault.parse_frontmatter(text)
+            for m in _HEADING_DATE_RE.finditer(body):
+                d = _parse_date(m.group(1))
+                if d is not None:
+                    days.add(d)
+        events.extend(sorted(days))
+    return events
+
+
+def _compute_trend(events: list[date], range_: str, today: date) -> dict:
+    """FR-DASH-02/05 三档趋势，X 轴按天（只有 6m 按月）。
+
+    口径（2026-12-04 用户要求：X 轴具体到哪一天、Y 轴是当天更新了几篇售后笔记）：
+    - month（界面「本周」，range 键沿用历史 API 契约）：本周一 → 今天，逐日一个桶；
+    - 30d（「近 30 天」）：今天往前数 30 天，逐日一个桶；
+    - 6m（「近 6 月」）：近 6 个自然月，按月一个桶。
+
+    统计的是**更新次数**（见 _update_events）：一次 = 某天有一篇笔记被更新，同一篇同一天
+    只算一次，所以单日柱高正好等于「那天更新了几篇售后笔记」。不按 updated_date 落桶——
+    那个字段只有最后一次更新，写不出趋势。
+    """
     buckets: list[tuple[date, date]] = []
+    granularity = "day"
     if range_ == "month":
-        first = today.replace(day=1)
-        cursor = _week_start(first)
+        cursor = _week_start(today)  # 本周一（跨月也照实画，11-30 那种零值日不隐藏）
         while cursor <= today:
-            buckets.append((cursor, min(cursor + timedelta(days=6), today)))
-            cursor += timedelta(days=7)
+            buckets.append((cursor, cursor))
+            cursor += timedelta(days=1)
     elif range_ == "30d":
-        cursor = _week_start(today - timedelta(days=34))  # 近 5 周（原型口径）
+        cursor = today - timedelta(days=29)  # 含今天，共 30 个点
         while cursor <= today:
-            buckets.append((cursor, min(cursor + timedelta(days=6), today)))
-            cursor += timedelta(days=7)
+            buckets.append((cursor, cursor))
+            cursor += timedelta(days=1)
     elif range_ == "6m":
+        granularity = "month"
         y, m = today.year, today.month
         months = []
         for _ in range(6):
@@ -196,15 +235,25 @@ def _compute_trend(rows: list[dict], range_: str, today: date) -> dict:
 
     series = []
     for lo, hi in buckets:
-        count = sum(1 for d in starts if lo <= d <= hi)
-        if range_ == "6m":
-            label = lo.strftime("%Y-%m")
-        elif range_ == "month":
-            label = f"{lo.strftime('%m-%d')}~{hi.strftime('%m-%d')}"
+        count = sum(1 for d in events if lo <= d <= hi)
+        if granularity == "month":
+            # 按月：标签 YYYY-MM（前端压缩成「12月」）
+            series.append({"bucket": lo.strftime("%Y-%m"), "count": count})
         else:
-            label = f"{lo.strftime('%m-%d')}~{hi.strftime('%m-%d')}"
-        series.append({"bucket": label, "count": count})
-    return {"range": range_, "series": series, "total": sum(x["count"] for x in series)}
+            # 按天：label = MM-DD；weekday 供前端在点少时显示第二行（本周图 7 个点足够宽）
+            series.append(
+                {
+                    "bucket": lo.strftime("%m-%d"),
+                    "count": count,
+                    "weekday": "周" + "一二三四五六日"[lo.weekday()],
+                }
+            )
+    return {
+        "range": range_,
+        "granularity": granularity,
+        "series": series,
+        "total": sum(x["count"] for x in series),
+    }
 
 
 def summary(conn) -> dict:

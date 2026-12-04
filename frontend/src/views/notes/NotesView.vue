@@ -507,11 +507,26 @@ async function patchMeta(patch: Record<string, string>) {
     const saved = await doSave(true)
     if (!saved || dirty.value) return // 冲突未解决，先不写头部
   }
+  const prevPath = selectedPath.value
   try {
-    const info = (await notesApi.meta(selectedPath.value, { ...patch, base_hash: baseHash.value })) as NoteDetail
+    const info = (await notesApi.meta(prevPath, { ...patch, base_hash: baseHash.value })) as NoteDetail & {
+      renamed_from?: string
+    }
+    // 改客户 / 项目名时后端会按「{客户}-{项目名}.md」把文件一并改名：
+    // 选中路径、路由、RAG 上下文都要跟到新路径，否则下次保存会写进已不存在的旧文件
+    if (info.path && info.path !== prevPath) {
+      selectedPath.value = info.path
+      rag.setContext({
+        notePath: info.path,
+        noteTitle: info.note_title,
+        customer: info.fields?.name || undefined,
+        project: (info.fields?.project as string) || undefined,
+      })
+      if (route.query.path !== info.path) router.replace({ path: '/notes', query: { path: info.path } })
+    }
     applyDetail(info)
     await refreshList()
-    ui.toast('success', '头部字段已更新')
+    ui.toast('success', info.renamed_from ? `已重命名为 ${info.path}` : '头部字段已更新')
   } catch (e) {
     await handleSaveError(e)
     await refreshList()

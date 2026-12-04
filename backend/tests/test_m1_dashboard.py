@@ -57,13 +57,16 @@ def _reset_cache():
 
 def test_summary_metrics(client):
     c, _ = client
+    today = date.today()
     resp = c.get("/api/dashboard/summary")
     assert resp.status_code == 200
     s = resp.json()
     assert s["active_count"] == 2
     assert s["archived_count"] == 1
     assert s["follow_up_count"] == 1
-    assert s["month_new_count"] == 2  # 20 天前与 3 天前两条 start 在本月内
+    # 本月新增按 start_date 落在当前自然月计（跨月初跑测试时，20 天前可能已落到上月）
+    starts = [today - timedelta(days=20), today - timedelta(days=3), today - timedelta(days=40)]
+    assert s["month_new_count"] == sum(1 for d in starts if (d.year, d.month) == (today.year, today.month))
     # 平均处理天数：(10) + (2) + (35) = 47/3 ≈ 16
     assert s["avg_handle_days"] == round((10 + 2 + 35) / 3)
     top = {x["customer"]: x for x in s["customer_top"]}
@@ -109,15 +112,107 @@ def test_trend_three_ranges(client):
         assert all("bucket" in x and "count" in x for x in series)
         if range_ == "6m":
             assert len(series) == 6  # 近 6 月按月
+            assert body["granularity"] == "month"
+        elif range_ == "month":
+            # 本周：周一 → 今天逐日，1~7 个点
+            assert 1 <= len(series) <= 7
+            assert body["granularity"] == "day"
         else:
-            assert 4 <= len(series) <= 6  # 本月按周 / 近 5 周按周
+            assert len(series) == 30  # 近 30 天逐日，含今天
+            assert body["granularity"] == "day"
         total = sum(x["count"] for x in series)
-        if range_ == "month":
-            # 本月内 start 的有 2 条（20 天前 / 3 天前）——跨月边界周可能覆盖到，宽松断言
-            assert total >= 2
-    # month 桶标签形如 11-03~11-09
-    m = c.get("/api/dashboard/trend?range=month").json()["series"][0]["bucket"]
-    assert "~" in m and len(m.split("~")[0]) == 5
+        assert total == body["total"]
+    # 按天：标签是 MM-DD（不再是 11-03~11-09 那种周区间），并带 weekday 供前端显示第二行
+    daily = c.get("/api/dashboard/trend?range=month").json()["series"]
+    assert all("~" not in x["bucket"] and len(x["bucket"]) == 5 for x in daily)
+    assert all(x["weekday"] in ("周一", "周二", "周三", "周四", "周五", "周六", "周日") for x in daily)
+    # 本周第一天必须是本周一（today - today.weekday()）
+    assert daily[0]["bucket"] == (today - timedelta(days=today.weekday())).strftime("%m-%d")
+    # 近 30 天：首尾分别是 29 天前与今天，日期连续
+    m30 = [x["bucket"] for x in c.get("/api/dashboard/trend?range=30d").json()["series"]]
+    assert m30[0] == (today - timedelta(days=29)).strftime("%m-%d")
+    assert m30[-1] == today.strftime("%m-%d")
+    assert len(set(m30)) == 30
+
+
+def test_trend_counts_note_updates(client):
+    """趋势统计的是「更新次数」：建项目 1 次 + 正文每个日期小节 1 次。
+
+    今天 12/4、近 30 天窗口内：老用例两条笔记各贡献 1 次（start 分别 20 天前 / 3 天前），
+    新笔记 start=昨天 + 两个日期小节（前天 / 今天）→ 3 次，合计 5 次。
+    """
+    c, notes_dir = client
+    today = date.today()
+    (notes_dir / "丙客户-调试记录.md").write_bytes(
+        (
+            "---\nname: 丙客户\nproject: 调试记录\nstatus: 进行中\n"
+            f"start_date: {(today - timedelta(days=1)).isoformat()}\n"
+            f"updated: {today.isoformat()}\n---\n\n# 调试记录\n\n"
+            f"## {(today - timedelta(days=3)).isoformat()} 第一次更新\n现象…\n\n"
+            f"## {today.isoformat()} 第二次更新\n现象…\n"
+        ).encode("utf-8")
+    )
+    c.get("/api/notes")  # 触发重扫，让看板能看到新笔记
+
+    t = c.get("/api/dashboard/trend?range=30d").json()
+    assert t["total"] == 5
+    assert t["total"] == sum(x["count"] for x in t["series"])
+
+
+def test_trend_same_day_sections_count_once(client):
+    """同一篇笔记同一天写多个小节只算一次（当天动过一次），不同笔记各算各的。"""
+    c, notes_dir = client
+    today = date.today()
+    (notes_dir / "丁客户-同日两条.md").write_bytes(
+        (
+            "---\nname: 丁客户\nproject: 同日两条\nstatus: 进行中\n"
+            f"start_date: {today.isoformat()}\n"
+            f"updated: {today.isoformat()}\n---\n\n# 同日两条\n\n"
+            f"## {today.isoformat()} 上午的问题\n…\n\n"
+            f"## {today.isoformat()} 下午的问题\n…\n"
+        ).encode("utf-8")
+    )
+    c.get("/api/notes")
+
+    t = c.get("/api/dashboard/trend?range=30d").json()
+    # 老用例 two 条（20/3 天前）+ 这篇今天的 1 次 = 3
+    assert t["total"] == 3
+
+
+def test_trend_daily_bucket_counts_notes_per_day(client):
+    """X 轴按天、Y 轴 = 当天更新了几篇笔记：同一天两篇不同笔记 → 该天柱高 2。
+
+    本周图里的柱子必须落在各自日期上，不能像旧的周桶那样把 11-30~12-04 合成一根。
+    """
+    c, notes_dir = client
+    today = date.today()
+
+    def same_day_note(name: str, project: str) -> None:
+        (notes_dir / name).write_bytes(
+            (
+                f"---\nname: 戊客户\nproject: {project}\nstatus: 进行中\n"
+                f"start_date: {today.isoformat()}\n"
+                f"updated: {today.isoformat()}\n---\n\n正文\n"
+            ).encode("utf-8")
+        )
+
+    same_day_note("戊客户-甲设备.md", "甲设备")
+    same_day_note("戊客户-乙设备.md", "乙设备")
+    c.get("/api/notes")
+
+    body = c.get("/api/dashboard/trend?range=month").json()
+    by_day = {x["bucket"]: x["count"] for x in body["series"]}
+    # 今天两篇笔记各 1 次 → 今天这根柱子高 2
+    assert by_day[today.strftime("%m-%d")] == 2
+    # 本周窗口内另有夹具里「3 天前建项」那篇（是否落在本周取决于今天是周几）
+    week_start = today - timedelta(days=today.weekday())
+    expect_days = {today}
+    if today - timedelta(days=3) >= week_start:
+        expect_days.add(today - timedelta(days=3))
+    # 有值的柱子日期 == 预期日期集合：多天不会被并进同一根柱子
+    assert {k for k, v in by_day.items() if v} == {d.strftime("%m-%d") for d in expect_days}
+    expected_total = 2 + (1 if len(expect_days) == 2 else 0)  # 今天两篇 + 可能落在本周的「3 天前」
+    assert sum(by_day.values()) == body["total"] == expected_total
 
 
 def test_cache_fingerprint_invalidation(client):

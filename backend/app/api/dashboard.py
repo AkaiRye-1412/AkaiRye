@@ -21,7 +21,7 @@ def trend(
     range: str = Query("month", pattern="^(month|30d|6m)$"),
     conn: Connection = Depends(get_db),
 ) -> dict:
-    """FR-DASH-05 三档（Q-06）；聚合粒度：month/30d 按周、6m 按月（原型口径）。"""
+    """FR-DASH-05 三档（Q-06）；聚合粒度：month（本周）/30d 按天、6m 按月。"""
     vault.rescan_all(conn)
     return dashboard_service.trend(conn, range)
 

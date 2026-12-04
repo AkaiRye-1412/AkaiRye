@@ -227,6 +227,29 @@ def _apply_head_updates(text: str, updates: dict[str, str]) -> str:
     return f"---\n{block}\n---{gap}{text[m.end():]}"
 
 
+def _sync_h1_title(text: str, old: str, new: str) -> str:
+    """项目名（frontmatter `project`）改名后，同步正文首个 H1。
+
+    列表标题优先取正文 H1（见 extract_title），只改 frontmatter 会造成「项目名改了、
+    笔记标题还是旧的」；这里仅在首个 H1 恰好等于旧项目名时替换——H1 是自定义标题
+    （如「聚康点胶机调试记录」）时不动，避免误改用户措辞。
+    """
+    if not old or not new or old == new:
+        return text
+    _, body, _, _ = parse_frontmatter(text)
+    offset = len(text) - len(body)
+    pos = 0
+    for line in body.splitlines(keepends=True):
+        m = _H1_RE.match(line.strip())
+        if m:
+            if m.group(1).strip() != old:
+                return text
+            ending = line[len(line.rstrip("\r\n")):]  # 保留原换行（\n / \r\n）
+            return f"{text[: offset + pos]}# {new}{ending}{body[pos + len(line):]}"
+        pos += len(line)
+    return text
+
+
 def _write_text(path: Path, text: str) -> None:
     """以字节写入（禁用 universal newline 翻译）：Windows 上 write_text 会把 \n 翻译成 \r\n，
     反复保存会造成 \r\r\n 累积损坏。"""
@@ -1028,10 +1051,73 @@ def set_status(conn, rel: str, status: str) -> dict:
 META_KEY_MAP = {"customer": "name", "project_name": "project", "status": "status", "start_date": "start_date"}
 
 
+def _rename_note_file(
+    conn, rel: str, target: Path, old_fields: dict[str, str], new_customer: str, new_project: str
+) -> str | None:
+    """客户 / 项目名变更后，按命名规范 `{客户}-{项目名}.md` 一并重命名文件并迁移引用。
+
+    只在现有文件名**严格等于**旧「客户-项目名」时执行：自定义命名的笔记保留原名，避免
+    把用户起的名字改掉。目标文件已存在时放弃改名（绝不覆盖别人的笔记），返回 None。
+
+    迁移范围：note_file.path / chunk.note_path / note_brand.note_path / rag_citation.note_path。
+    chunk_fts（tokens, chunk_id）与 chunk_vec（按 chunk 主键）不含路径，无需动；
+    附件引用是 vault 内的相对路径，也不受影响。
+    返回新的相对路径（= 新主键）；未改名返回 None。
+    """
+    if Path(rel).is_absolute():  # 外部白名单目录以绝对路径为主键，不改名
+        return None
+    old_customer = (old_fields.get("name") or "").strip()
+    old_project = (old_fields.get("project") or "").strip()
+    if not old_customer or not old_project:
+        return None
+    if target.stem.strip() != f"{old_customer}-{old_project}":
+        return None
+    new_stem = f"{new_customer}-{new_project}"
+    if not new_stem.strip() or new_stem == target.stem:
+        return None
+    # 头部字段没有字符校验（用户可能输入 `/`），非法文件名一律放弃改名，保住正文
+    if any(ch in new_stem for ch in '\\/:*?"<>|') or len(new_stem) > 120:
+        return None
+    new_abs = target.with_name(f"{new_stem}{target.suffix}")
+    if new_abs.exists():
+        return None
+    new_rel = Path(rel).with_name(new_abs.name).as_posix()
+
+    try:
+        shutil.move(str(target), str(new_abs))
+    except OSError:  # 被 Obsidian / 杀软占用：放弃改名，正文已经写好，不影响头部字段
+        return None
+
+    # chunk.note_path 有 FOREIGN KEY(note_file.path) 且没有 ON UPDATE CASCADE：
+    # 父行与子行无论谁先改，中间态都会瞬时违例，所以把检查推迟到 commit（update_meta 统一提交）。
+    # 注意必须在事务**内**设这个 pragma，否则对本次写入不生效（实测会撞 FOREIGN KEY）。
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("PRAGMA defer_foreign_keys = ON")
+    conn.execute("UPDATE note_file SET path=? WHERE path=?", (new_rel, rel))
+    conn.execute("UPDATE chunk SET note_path=? WHERE note_path=?", (new_rel, rel))
+    # 老库可能没有这两张表的列/表，迁移失败不该阻断改名（引用丢失可重建，文件必须一致）
+    for sql in (
+        "UPDATE note_brand SET note_path=? WHERE note_path=?",
+        "UPDATE rag_citation SET note_path=? WHERE note_path=?",
+    ):
+        try:
+            conn.execute(sql, (new_rel, rel))
+        except Exception:  # noqa: BLE001
+            pass
+    return new_rel
+
+
 def update_meta(
     conn, rel: str, updates: dict[str, str | None], base_hash: str | None = None, force: bool = False
 ) -> dict:
-    """更新头部字段（FR-NOTE-03/11）：只改 frontmatter，正文逐字保留。
+    """更新头部字段（FR-NOTE-03/11）：改 frontmatter，正文逐字保留。
+
+    例外（都是为了让「改了名」真的处处一致）：
+    - 项目名（project）变更时，正文首个 H1 若正好是旧项目名，一并改名——列表标题取的就是 H1；
+    - 客户 / 项目名变更后，文件名若是规范命名的 `{客户}-{项目名}.md`，随之一并重命名，
+      并迁移 note_file.path / chunk / note_brand / rag_citation 里的路径引用
+      （返回体里的 path 即新路径，前端需要跟着切换当前选中项）。
 
     冲突语义与 save_note 一致：文件当前 hash ≠ base_hash 且未 force → EditConflict。
     """
@@ -1069,15 +1155,37 @@ def update_meta(
         raise ValueError("没有需要更新的字段")
 
     patch.setdefault("updated", date.today().isoformat())
-    _write_text(target, _apply_head_updates(text, patch))
+    old_fields = parse_frontmatter(text)[0]
+    old_project = (old_fields.get("project") or "").strip()
+    new_text = _apply_head_updates(text, patch)
+    # 项目名改名 → 正文标题跟着改（H1 等于旧名才动，见 _sync_h1_title）
+    if patch.get("project") and patch["project"] != old_project:
+        new_text = _sync_h1_title(new_text, old_project, patch["project"])
+    _write_text(target, new_text)
+
+    # 客户 / 项目名变了 → 按命名规范把文件也改名（否则文件名永远停在旧名）
+    renamed_from: str | None = None
+    new_customer = (patch.get("name") or old_fields.get("name") or "").strip()
+    new_project = (patch.get("project") or old_project).strip()
+    if new_customer != (old_fields.get("name") or "").strip() or new_project != old_project:
+        new_rel = _rename_note_file(conn, rel, target, old_fields, new_customer, new_project)
+        if new_rel:
+            renamed_from, rel = rel, new_rel
+            target = safe_rel_path(conn, rel)
+
     row = scan_file(conn, target, rel,
                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     source_of(conn, target))
     conn.commit()
-    broker.publish("note.changed", {"path": rel, "change": "modified",
-                                    "customer": row["customer"], "project": row["project_name"]})
+    event = {"path": rel, "change": "modified",
+             "customer": row["customer"], "project": row["project_name"]}
+    if renamed_from:
+        event["renamed_from"] = renamed_from
+    broker.publish("note.changed", event)
     info = read_note(conn, rel)
     info["note"] = row
+    if renamed_from:
+        info["renamed_from"] = renamed_from
     return info
 
 

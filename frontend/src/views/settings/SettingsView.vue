@@ -36,7 +36,7 @@ const PRESETS: Record<string, { base_url: string; model: string }> = {
   [CUSTOM_PROVIDER]: { base_url: '', model: '' },
 }
 
-const RANGE_LABEL: Record<string, string> = { month: '本月', '30d': '近 30 天', '6m': '近 6 个月' }
+const RANGE_LABEL: Record<string, string> = { month: '本周', '30d': '近 30 天', '6m': '近 6 个月' }
 
 // ---- 表单状态 --------------------------------------------------------------
 

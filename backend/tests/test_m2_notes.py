@@ -233,6 +233,128 @@ def test_meta_patch_head_fields(client):
     assert empty.status_code == 400
 
 
+def test_project_rename_syncs_h1_title(client):
+    """项目名改名要同步正文 H1：列表标题取 H1，只改 frontmatter 会出现「名字没变」。"""
+    c, notes_dir = client
+    path = "星河纸业-复卷机张力控制异常.md"
+    info = c.get(f"/api/notes/{path}").json()
+    assert info["note_title"] == "复卷机张力控制异常"
+
+    resp = c.patch(
+        f"/api/notes/{path}/meta",
+        json={"project_name": "卷绕机张力控制", "base_hash": info["content_hash"]},
+    )
+    assert resp.status_code == 200
+    # 文件按规范一并改名（客户-项目名.md）
+    path = resp.json()["path"]
+    assert path == "星河纸业-卷绕机张力控制.md"
+    text = (notes_dir / path).read_text(encoding="utf-8")
+    assert "project: 卷绕机张力控制" in text
+    assert "# 卷绕机张力控制\n" in text
+    assert "正文。" in text  # 其余正文逐字保留
+
+    note = {n["path"]: n for n in c.get("/api/notes").json()}[path]
+    assert note["project_name"] == "卷绕机张力控制"
+    assert note["note_title"] == "卷绕机张力控制"
+
+
+def test_project_rename_keeps_custom_h1(client):
+    """H1 与旧项目名不一致（自定义标题）时不改正文，避免误改用户措辞。"""
+    c, notes_dir = client
+    path = "聚康-点胶机.md"
+    (notes_dir / path).write_bytes(
+        ("---\nname: 聚康\nproject: 点胶机\nstatus: 进行中\nstart_date: 2026-12-01\n"
+         "updated: 2026-12-01\n---\n\n# 点胶机调试记录\n\n正文。\n").encode("utf-8")
+    )
+    info = c.get(f"/api/notes/{path}").json()
+    resp = c.patch(
+        f"/api/notes/{path}/meta",
+        json={"project_name": "3D打印", "base_hash": info["content_hash"]},
+    )
+    assert resp.status_code == 200
+    text = (notes_dir / resp.json()["path"]).read_text(encoding="utf-8")
+    assert "project: 3D打印" in text
+    assert "# 点胶机调试记录" in text  # 自定义标题保持原样
+
+
+def test_rename_project_moves_file_and_references(client):
+    """改项目名：文件按 {客户}-{项目名}.md 重命名，note_file / chunk / 品牌标签路径一起迁移。"""
+    import sqlite3
+
+    from app.core import paths
+
+    c, notes_dir = client
+    old = "星河纸业-复卷机张力控制异常.md"
+    new = "星河纸业-绕组张力控制.md"
+    info = c.get(f"/api/notes/{old}").json()
+
+    db = sqlite3.connect(paths.db_path())
+    db.execute(
+        "INSERT INTO chunk (source_type, note_path, seq, title_path, content, content_hash,"
+        " model_id, dim, status, indexed_at)"
+        " VALUES ('note', ?, 0, '复卷机张力控制异常', '内容', 'h', 'stub', 8, 'ready', '2026-12-04T00:00:00+00:00')",
+        (old,),
+    )
+    db.execute(
+        "INSERT INTO note_brand (note_path, brand, source, updated_at) VALUES (?, 'ACS', 'manual', '2026-12-04')",
+        (old,),
+    )
+    db.commit()
+    db.close()
+
+    resp = c.patch(
+        f"/api/notes/{old}/meta",
+        json={"project_name": "绕组张力控制", "base_hash": info["content_hash"]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["path"] == new
+    assert resp.json()["renamed_from"] == old
+    assert not (notes_dir / old).exists() and (notes_dir / new).is_file()
+
+    listed = [n["path"] for n in c.get("/api/notes").json()]
+    assert new in listed and old not in listed
+
+    db = sqlite3.connect(paths.db_path())
+    assert db.execute("SELECT count(*) FROM chunk WHERE note_path=?", (old,)).fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM chunk WHERE note_path=?", (new,)).fetchone()[0] == 1
+    assert db.execute("SELECT brand FROM note_brand WHERE note_path=?", (new,)).fetchone() == ("ACS",)
+    db.close()
+
+
+def test_rename_skips_custom_filename(client):
+    """文件名不是「客户-项目名」规范时，改项目名只改头部，不动文件。"""
+    c, notes_dir = client
+    path = "20260818.md"  # 卡片：按日期命名，无 project 字段
+    info = c.get(f"/api/notes/{path}").json()
+    resp = c.patch(
+        f"/api/notes/{path}/meta",
+        json={"customer": "长峰机电", "base_hash": info["content_hash"]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["path"] == path
+    assert "renamed_from" not in resp.json()
+    assert (notes_dir / path).is_file()
+
+
+def test_rename_skips_when_target_exists(client):
+    """目标文件名已存在时不改名（绝不覆盖别人的笔记）。"""
+    c, notes_dir = client
+    (notes_dir / "星河纸业-目标名.md").write_bytes(
+        "---\nname: 星河纸业\nproject: 目标名\nstatus: 进行中\nstart_date: 2026-12-01\nupdated: 2026-12-01\n---\n\n# 目标名\n"
+        .encode("utf-8")
+    )
+    old = "星河纸业-复卷机张力控制异常.md"
+    info = c.get(f"/api/notes/{old}").json()
+    resp = c.patch(
+        f"/api/notes/{old}/meta",
+        json={"project_name": "目标名", "base_hash": info["content_hash"]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["path"] == old  # 头部字段改了，文件名字保持
+    assert (notes_dir / old).is_file()
+    assert "project: 目标名" in (notes_dir / old).read_text(encoding="utf-8")
+
+
 def test_status_patch_adds_missing_field(client):
     """卡片没有 status 字段时，归档自动补写该键（不要求先跑存量整理）。"""
     c, notes_dir = client
