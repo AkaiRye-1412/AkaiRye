@@ -96,15 +96,19 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* 面（surface）/ 卡（card）也改成半透明：深色下原本是实心 hex，
-     壁纸只能从 .card 的 --glass 透出来，表单、列表、浮层这些用 surface/card
-     的地方仍是死板的深色块，整块界面就「糊」成一片。留 .55/.62 的浓度，
-     既能透出壁纸，又不用给每个浮层单独加 backdrop。 */
-  --surface: rgba(22, 24, 29, 0.55);
-  --card: rgba(28, 31, 38, 0.62);
-  --line: #2c2f36;
-  --line-soft: #25282f;
-  --line-strong: #3b3f47;
+  /* 全透明模式第三轮：块状「面」也不铺深色了。
+     --surface 原本给表单/列表行/表头当实底，现在只留 3% 白（几乎看不见）；
+     --card 仍留深色，因为它是浮层（下拉、弹窗、toast、历史菜单）的底，
+     那些区域互相叠着，透明了会读不出字。 */
+  --surface: rgba(255, 255, 255, 0.03);
+  --card: rgba(26, 29, 35, 0.86);
+  --line: rgba(255, 255, 255, 0.14);
+  /* 分隔线一律不画（卡片脚注、列表行、表格线），只靠间距分隔 */
+  --line-soft: transparent;
+  --line-strong: rgba(255, 255, 255, 0.16);
+  /* 小模块外框：卡片整体不铺底也不画框，但里面的 KPI 块 / 图表块 / 仓库小卡
+     要靠这一圈线立住边界，否则全透明后信息会糊成一片（用户 2026-12-05 指定） */
+  --frame: rgba(255, 255, 255, 0.2);
   --ink: #e9e8e3;
   --ink-2: #c6c4be;
   /* 全透明模式下二级/三级文字直接压在壁纸上，原来的 #9b988f / #85827a 太暗，
@@ -112,7 +116,8 @@
   --ink-3: #b6b3aa;
   --muted: #a19e95;
   --muted-2: #85827a;
-  --hover: var(--glass-1);
+  /* hover 仍是唯一保留的「块」反馈：--glass-1 已经透明，这里单独给值 */
+  --hover: rgba(255, 255, 255, 0.07);
   --paper: #1b1e24;
 
   --blue: #4b8fe0;
@@ -146,27 +151,30 @@
      暗度改由壁纸自己承担（brightness .50 + 蒙层 .42），否则侧栏/卡片就会像
      一块块灰色板子盖在图上——用户要的是「图整幅可见，只剩信息」。
      只有浮层/输入框（--glass-5、--card、--surface）保留实底，否则弹层里读不了字。 */
-  --glass: rgba(255, 255, 255, 0.045);
+  --glass: transparent;
   --glass-strong: rgba(255, 255, 255, 0.06);
   --glass-blur: blur(10px) saturate(1.15);
-  /* 1~2 档是叠在已有底上的「微高光」（hover / 次级块）；3~4 档当「面」用，
-     全透明模式下也只留淡白高光，不再铺深色。 */
-  --glass-1: rgba(255, 255, 255, 0.05);
-  --glass-2: rgba(255, 255, 255, 0.07);
-  --glass-3: rgba(255, 255, 255, 0.05);
-  --glass-4: rgba(255, 255, 255, 0.075);
+  /* 1 档是「块状底」（KPI 块 / 仓库小卡 / 次级面板）→ 全透明，直接消失；
+     2~4 档留给 hover 与极淡高光，仍是白而不是深色，免得又出现灰板子。 */
+  --glass-1: transparent;
+  --glass-2: rgba(255, 255, 255, 0.06);
+  --glass-3: rgba(255, 255, 255, 0.06);
+  --glass-4: rgba(255, 255, 255, 0.085);
   /* 5 档给浮层/输入框：这些必须能读字，保留深色实底 */
   --glass-5: rgba(24, 27, 33, 0.72);
 
-  --hairline: rgba(255, 255, 255, 0.12);
-  --hairline-soft: rgba(255, 255, 255, 0.08);
+  /* 描边与分隔线全部透明：卡片、列表行、表格线都不再画框（用户选择「一起去掉」）。
+     控件（input/button）走 --line，仍保留，否则不知道哪里能点。 */
+  --hairline: transparent;
+  --hairline-soft: transparent;
   --shadow-color: 0, 0, 0;
 
   --scrim-rgb: 10, 12, 15;
   --wallpaper-veil: 0.36;
   --wallpaper-brightness: 0.58;
   --wallpaper-saturate: 0.80;
-  --sidebar-bg: rgba(255, 255, 255, 0.03);
+  /* 侧栏也彻底透明：3% 白在深色图上仍能看出一条竖带 */
+  --sidebar-bg: transparent;
 }
 
 * { box-sizing: border-box; }
@@ -208,7 +216,10 @@ a { color: inherit; text-decoration: none; }
   pointer-events: none;
 }
 .app-bg {
-  background: #dfe3e6 url('/bg.jpg') center 45% / cover no-repeat;
+  /* 顶部对齐：原图是 4:3 横构图，cover 到宽屏后高度会溢出很多，
+     纵向居中（45%）会把人物头部切在视口外，只看到身体。
+     改成 top 后从图的顶边开始显示，头部与围巾完整落在画面里。 */
+  background: #dfe3e6 url('/bg.jpg') center top / cover no-repeat;
   filter: blur(var(--wallpaper-blur)) saturate(var(--wallpaper-saturate))
     brightness(var(--wallpaper-brightness));
 }
@@ -848,4 +859,130 @@ a { color: inherit; text-decoration: none; }
 .trans-md sup {
   font-size: 0.78em;
   line-height: 0;
+}
+
+
+/* ================= 全透明模式：块状底与描边统一清零（深色专用） =================
+ * 列表行、表格行、chip 这类「一行一条」的元素不再铺色画线，只靠间距分隔。
+ * :not(:hover) 是给 hover 留门——用户要求「移上去仍要有反馈」。
+ * 注意：KPI 块 / 仓库小卡 / 指标卡 / 图表块这几个**是要留外框的**（见下一段），
+ * 不在此列，否则会被这里按住变成无框。
+ */
+:root[data-theme='dark'] :is(
+  .trans-input,
+  .project-row,
+  .note-row,
+  .pdf-row,
+  .pdf-group,
+  .cl-row,
+  .brand-chip,
+  .pgroup-head,
+  .count-pill,
+  .badge
+):not(:hover) {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+/* ---- 小模块保留外框（2026-12-05 用户第二轮澄清）----
+ * 大卡片（.card / 侧栏 / 知识助手）完全透明不铺底也不画框，
+ * 那么里面的信息块就必须靠自己这圈线立住：KPI 四块、两个图表块、
+ * 英中翻译块、项目开发的仓库小卡、存量整理的指标卡。
+ * 只画框、不铺底——底色透明，壁纸继续透出来。 */
+:root[data-theme='dark'] :is(
+  .stat-tile,
+  .chart-card,
+  .trans-block,
+  .repo-chip,
+  .metric
+) {
+  background: transparent !important;
+  border: 1px solid var(--frame) !important;
+  border-radius: 11px;
+}
+/* 翻译块原本只有一条上边线，加了整框后把上边距收回来，避免双线 */
+:root[data-theme='dark'] .trans-block { padding: 10px 11px 11px; margin: 6px 18px 14px; }
+/* 仓库小卡悬停仍要有反馈：底色淡白 + 蓝框 */
+:root[data-theme='dark'] .repo-chip:hover {
+  background: var(--hover) !important;
+  border-color: var(--blue-line) !important;
+}
+
+/* 「待跟进」的琥珀底去掉：告警靠数字与圆点的颜色表达，不再铺一块色；
+   外框仍保留（它是 KPI 块之一），只是不再染琥珀。 */
+:root[data-theme='dark'] .stat-tile.warn {
+  background: transparent !important;
+  border-color: var(--frame) !important;
+}
+
+/* 卡片头/脚的分隔线一并去掉，只留间距 */
+:root[data-theme='dark'] .card-foot,
+:root[data-theme='dark'] .card-head,
+:root[data-theme='dark'] .editor-foot {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+/* ---- 分组标题（笔记/随记列表的「安调管理 2」「炬光 5」）----
+ * 原本是整条淡蓝底 + 蓝描边，在壁纸上就是一条色带。去掉底与线，
+ * 层级改由「蓝色小字 + 折叠箭头 + 收起时压暗」表达；悬停仍给一层淡蓝做反馈。 */
+:root[data-theme='dark'] :is(.notes-group-label, .memos-group-label),
+:root[data-theme='dark'] :is(.notes-group-label, .memos-group-label).collapsed {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+:root[data-theme='dark'] :is(.notes-group-label, .memos-group-label):hover,
+:root[data-theme='dark'] :is(.notes-group-label, .memos-group-label):active {
+  background: rgba(75, 143, 224, 0.1) !important;
+}
+
+/* ---- 底部输入条（知识助手最下面那一条）----
+ * .input-row 是 6% 白 + 磨砂，压在图上看像一条状态栏；清掉底与上边线，
+ * 只留输入框自己的描边，仍然一眼知道在哪打字。 */
+:root[data-theme='dark'] .input-row {
+  background: transparent !important;
+  border-top-color: transparent !important;
+}
+:root[data-theme='dark'] .ask-input {
+  background: transparent !important;
+}
+
+/* ---- 大外框：完全透明，不铺底、不磨砂、不画框 ----
+ * 「蒙版」来自三处叠加：background（哪怕是 6% 白）、backdrop-filter 的磨砂
+ * （图被糊成一块均匀色，边界一眼看得到）、以及 .card 顶部那条 inset 高光。
+ * 三者一起去掉，壁纸才是整幅连续的。小模块另画外框（见上一段）。
+ * .topbar 同理：顶栏的 6% 白 + 磨砂会在页面最上方横一条浅带，下边缘齐平得像块板。 */
+:root[data-theme='dark'] :is(.card, .sidebar, .profile-card, .rag-dock, .topbar) {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+/* 助手的回答气泡也是「大块」：去掉底色、描边与磨砂，只留文字 */
+:root[data-theme='dark'] .msg.assistant {
+  background: transparent !important;
+  border-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-theme='dark'] .rag-dock {
+  border-left-color: transparent;
+}
+
+/* ---- 草稿箱 / 笔记编辑器的「纸面」----
+ * .live-md 上有三样东西叠出那块圆角灰板：6% 白底、backdrop-filter 磨砂、
+ * 1px 的 --glass-3 描边（比卡片描边亮，所以框特别明显）。
+ * 全透明模式下三样都去掉，纸面和壁纸连成一片；只保留聚焦时的蓝框作为定位提示。 */
+:root[data-theme='dark'] .live-md {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: transparent !important;
+}
+:root[data-theme='dark'] .live-md:focus-within {
+  border-color: var(--blue-line) !important;
+  box-shadow: none !important;
 }
