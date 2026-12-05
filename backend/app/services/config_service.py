@@ -74,6 +74,10 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "catalog_llm": True,      # 是否让 LLM 选章节（关掉只保留术语表，覆盖率会大跌）
     },
     "dashboard": {"follow_up_days": 7, "default_range": "month"},
+    # 外观（设置页「背景图片」）：图片目录 + 当前文件名；文件名为空 = 前端内置的 /bg.jpg。
+    # 存后端而不是 localStorage：换成壁纸属于「这台机器的工作台长什么样」，
+    # 不该因为清了浏览器缓存、换了端口就回到默认图。
+    "ui": {"wallpaper_dir": "", "wallpaper": ""},
     "backup": {"dir": "", "keep": 7},
     # 快捷键（前端「快捷键」弹窗可改；组合键存规范字符串，形如 Ctrl+K / Alt+1）
     # cycle_scope 切换检索范围 / open_terminal 打开终端 / toggle_dock 知识助手⇄草稿箱

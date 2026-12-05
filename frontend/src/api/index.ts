@@ -187,6 +187,48 @@ export const attachmentsApi = {
   url: (name: string) => `/api/attachments/${encodeURIComponent(name)}`,
 }
 
+/**
+ * 背景图片（外观）：目录里的图片列出来 → 点一张即时切换。
+ * 当前选择存 config.ui（wallpaper_dir + wallpaper），空文件名 = 内置 /bg.jpg。
+ */
+export interface WallpaperItem {
+  name: string
+  /** 带 mtime 分片的直出地址，同名换内容也不会吃到旧图 */
+  url: string
+  size: number
+  mtime: number
+}
+
+export interface WallpaperList {
+  dir: string
+  exists: boolean
+  default_dir: string
+  current: string
+  items: WallpaperItem[]
+}
+
+export const wallpaperApi = {
+  /** 传 dir 只看该目录（用于「选完目录先看一眼」），不落库 */
+  list: (dir?: string) =>
+    http.get<WallpaperList>(
+      `/api/wallpaper${dir === undefined ? '' : `?dir=${encodeURIComponent(dir)}`}`,
+    ),
+  /** 存进当前背景目录（目录不存在会自动建），返回落盘文件名 */
+  upload: (files: File[]) => {
+    const fd = new FormData()
+    // 字段名必须与后端签名一致（files: list[UploadFile] → 多文件走同一个字段名）
+    for (const f of files) fd.append('files', f, f.name)
+    return http.upload<{ saved: string[]; dir: string }>('/api/wallpaper/upload', fd)
+  },
+  /** 删除目录里的一张图；删的是当前在用的那张时后端会把 wallpaper 清空（cleared=true） */
+  remove: (name: string) =>
+    http.delete<{ deleted: string; cleared: boolean; dir: string }>(
+      `/api/wallpaper?name=${encodeURIComponent(name)}`,
+    ),
+  /** 单个文件的直出地址：外壳按 config.ui.wallpaper 贴背景用（空名回落到内置 /bg.jpg） */
+  url: (name: string) => `/api/wallpaper/file?name=${encodeURIComponent(name)}`,
+}
+
 export const draftsApi = {
   list: () => http.get<DraftItem[]>('/api/drafts'),
   read: (path: string) => http.get<DraftItem>(`/api/drafts/content?path=${encodeURIComponent(path)}`),

@@ -10,7 +10,17 @@
  * - 保存后热生效（config.updated 广播）。
  */
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { configApi, kbApi, ollamaApi, reposApi, type Brand, type KbStats, type OllamaModel } from '@/api'
+import {
+  configApi,
+  kbApi,
+  ollamaApi,
+  reposApi,
+  wallpaperApi,
+  type Brand,
+  type KbStats,
+  type OllamaModel,
+  type WallpaperItem,
+} from '@/api'
 import { ApiError } from '@/api/http'
 import { useConfigStore } from '@/stores/config'
 import { useUiStore } from '@/stores/ui'
@@ -36,7 +46,7 @@ const PRESETS: Record<string, { base_url: string; model: string }> = {
   [CUSTOM_PROVIDER]: { base_url: '', model: '' },
 }
 
-const RANGE_LABEL: Record<string, string> = { month: '本周', '30d': '近 30 天', '6m': '近 6 个月' }
+// 看板范围等常量随「待跟进阈值 / 看板默认范围」那块一起撤掉了（见下方 dashboard 注释）
 
 // ---- 表单状态 --------------------------------------------------------------
 
@@ -293,7 +303,136 @@ async function pickDbFileDir() {
 function removeRoot(key: RootGroupKey, index: number) {
   paths[key].splice(index, 1)
 }
+
+/**
+ * 看板两个参数（待跟进阈值 / 默认范围）：2026-12-05 起不再在设置页露出——
+ * 那块位置让给了「背景图片」。表单与 payload 保留，是为了 snapshot/保存链路不断，
+ * 真要改这两个值（后端默认 7 天 / 本周）时把控件加回来即可。
+ */
 const dashboard = reactive({ follow_up_days: 7, default_range: 'month' })
+
+// ---- 背景图片（config.ui） -------------------------------------------------
+
+const wallpaper = reactive({
+  dir: '',
+  defaultDir: '',
+  /** 上次读到的目录（落库值或默认值）；用来判断「用户到底改没改」，别把默认路径顺手写进配置 */
+  savedDir: '',
+  current: '',
+  exists: true,
+  loading: false,
+  items: [] as WallpaperItem[],
+})
+/** 目录表单是自由编辑的，保存前先清掉尾部分隔符，免得 `E:\a\` 与 `E:\a` 反复判脏 */
+function normDir(v: string) {
+  return v.trim().replace(/[\\/]+$/, '')
+}
+
+async function loadWallpapers(previewDir?: string) {
+  wallpaper.loading = true
+  try {
+    const r = await wallpaperApi.list(previewDir)
+    wallpaper.dir = r.dir
+    wallpaper.savedDir = r.dir
+    wallpaper.defaultDir = r.default_dir
+    wallpaper.current = r.current
+    wallpaper.exists = r.exists
+    wallpaper.items = r.items
+  } catch (e) {
+    ui.toast('error', (e as Error).message || '读取背景图目录失败')
+  } finally {
+    wallpaper.loading = false
+  }
+}
+
+async function pickWallpaperDir() {
+  const r = await pickFolder()
+  if (r.status !== 'ok') return
+  wallpaper.dir = r.path
+  await commitWallpaperDir()
+}
+
+/** 目录改了才落库；落库后按新目录重新列一遍（顺手验证目录里有没有图） */
+async function commitWallpaperDir() {
+  const dir = normDir(wallpaper.dir)
+  // 和「上次读到的目录」比，而不是和 config 比：默认目录时 config 是空串、表单是完整路径，
+  // 那样一失焦就会把默认路径写进配置，看着像用户改过
+  if (dir === normDir(wallpaper.savedDir)) return
+  try {
+    await configStore.save({ ui: { wallpaper_dir: dir } })
+    await loadWallpapers()
+    ui.toast('info', dir ? `背景图目录：${dir}` : '已回到默认背景图目录')
+  } catch (e) {
+    ui.toast('error', (e as Error).message || '保存背景图目录失败')
+  }
+}
+
+/** 点一张就用一张：文件名写进 config.ui.wallpaper（空串 = 内置 /bg.jpg），外壳即时换图 */
+async function applyWallpaper(name: string) {
+  if (name === String(cfg.value.ui?.wallpaper ?? '')) return
+  try {
+    await configStore.save({ ui: { wallpaper: name } })
+    wallpaper.current = name
+    ui.toast('info', name ? `背景已切换：${name}` : '背景已换回默认壁纸')
+  } catch (e) {
+    ui.toast('error', (e as Error).message || '切换背景失败')
+  }
+}
+
+/** 从本机挑图存进当前目录（不用先去资源管理器里拷） */
+async function addWallpaperFiles(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = '' // 清掉，选同一张图也能再触发一次 change
+  if (!files.length) return
+  // 目录表单可能刚改还没失焦，先落库再上传，否则图会存进旧目录
+  await commitWallpaperDir()
+  try {
+    const r = await wallpaperApi.upload(files)
+    await loadWallpapers()
+    ui.toast('info', `已加入 ${r.saved.length} 张：${r.saved.join('、')}`)
+  } catch (e) {
+    ui.toast('error', (e as Error).message || '添加背景图失败')
+  }
+}
+
+/**
+ * 删除背景图：缩略图左上角的垃圾桶先只「待确认」，确认条出现后再真删。
+ * 不用 window.confirm——内嵌 webview 里弹窗可能被拦，也挡不住误点的下一步。
+ * 删的是当前在用的那张时，后端会顺手清空 config.ui → 这里同步刷一遍 config，
+ * 外壳（App.vue）才会立刻回到内置壁纸。
+ */
+const pendingDelete = ref('')
+const deleting = ref(false)
+
+function askDeleteWallpaper(name: string) {
+  pendingDelete.value = pendingDelete.value === name ? '' : name
+}
+
+async function confirmDeleteWallpaper() {
+  const name = pendingDelete.value
+  if (!name || deleting.value) return
+  deleting.value = true
+  try {
+    const r = await wallpaperApi.remove(name)
+    pendingDelete.value = ''
+    if (r.cleared) await configStore.load()
+    await loadWallpapers()
+    ui.toast('success', r.cleared ? `已删除：${name}（已回落到默认壁纸）` : `已删除：${name}`)
+  } catch (e) {
+    // 老后端没有 DELETE 路由会回 405（文案是 FastAPI 原生的 Method Not Allowed）：
+    // 这不是用户操作错了，直接把该做的事说清楚，免得以为按钮坏了
+    const stale = e instanceof ApiError && e.status === 405
+    ui.toast(
+      'error',
+      stale ? '后端还是旧版本：关掉窗口重开 start-kb.vbs 后再删' : (e as Error).message || '删除背景图失败',
+      7000,
+    )
+  } finally {
+    deleting.value = false
+  }
+}
+
 
 /**
  * 检索与切分参数（config.retrieval）
@@ -614,7 +753,7 @@ async function loadPage() {
   loadError.value = ''
   try {
     await configStore.load()
-    await Promise.all([refreshDbLocation(), refreshBrands()])
+    await Promise.all([refreshDbLocation(), refreshBrands(), loadWallpapers()])
     syncFromStore()
     if (embedding.mode === 'ollama') void loadOllamaModels(true)
     await refreshSide()
@@ -1628,58 +1767,143 @@ const indexPct = computed(() => {
             </label>
           </div>
 
-          <div class="loc-bottom">
-            <div class="cfg-col">
-              <div class="cfg-row dash-row">
-                <label class="field narrow">
-                  <span class="field-label">待跟进阈值</span>
-                  <div class="input-suffix">
-                    <input
-                      v-model.number="dashboard.follow_up_days"
-                      class="input mono"
-                      type="number"
-                      min="1"
-                      max="90"
-                    />
-                    <em>天</em>
-                  </div>
-                </label>
-                <label class="field">
-                  <span class="field-label">看板默认范围</span>
-                  <select v-model="dashboard.default_range" class="input">
-                    <option v-for="(label, v) in RANGE_LABEL" :key="v" :value="v">{{ label }}</option>
-                  </select>
-                </label>
-              </div>
-
-              <div class="index-mini">
-                <div class="im">
-                  <b>{{ readyNotes }}<em>/{{ totalNotes }}</em></b>
-                  <span>笔记已索引</span>
-                </div>
-                <div class="im">
-                  <b>{{ chunkCount.toLocaleString() }}</b>
-                  <span>切块</span>
-                </div>
-                <div class="im">
-                  <b>{{ vectorDim || '—' }}</b>
-                  <span>向量维度</span>
-                </div>
-                <button class="btn ghost sm" :disabled="indexing || indexRunning" @click="reindexAll">
-                  <Icon name="refresh" :size="13" />
-                  <span>{{ indexRunning ? '索引中…' : '重建全部索引' }}</span>
-                </button>
-              </div>
-
-              <div v-if="indexRunning" class="index-progress">
-                <div class="ip-head">
-                  <span>{{ kbStats?.indexing?.current || '正在建立索引' }}</span>
-                  <em>{{ indexPct }}%</em>
-                </div>
-                <div class="ip-bar"><i :style="{ width: indexPct + '%' }" /></div>
-              </div>
-            </div>
+          <!-- 索引维护：只剩一行统计 + 重建入口（原「待跟进阈值 / 看板默认范围」那块
+               占了两行，2026-12-05 按用户要求把空间让给下面的「背景图片」）。
+               重建按钮是全站唯一入口，别删：换向量模型 / 改切分粒度后都要靠它。 -->
+          <div class="index-line">
+            <span class="il-item">
+              <b>{{ readyNotes }}<em>/{{ totalNotes }}</em></b>
+              笔记已索引
+            </span>
+            <span class="il-item"><b>{{ chunkCount.toLocaleString() }}</b>切块</span>
+            <span class="il-item"><b>{{ vectorDim || '—' }}</b>向量维度</span>
+            <button
+              class="btn ghost sm il-btn"
+              type="button"
+              :disabled="indexing || indexRunning"
+              @click="reindexAll"
+            >
+              <Icon name="refresh" :size="13" />
+              <span>{{ indexRunning ? '索引中…' : '重建全部索引' }}</span>
+            </button>
           </div>
+
+          <div v-if="indexRunning" class="index-progress">
+            <div class="ip-head">
+              <span>{{ kbStats?.indexing?.current || '正在建立索引' }}</span>
+              <em>{{ indexPct }}%</em>
+            </div>
+            <div class="ip-bar"><i :style="{ width: indexPct + '%' }" /></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 背景图片 ==================== -->
+      <section class="card cfg-card span2">
+        <header class="cfg-head">
+          <div class="cfg-ic"><Icon name="sun" :size="17" /></div>
+          <div class="cfg-head-text">
+            <h3>背景图片</h3>
+            <span>图片放在本机目录里，点缩略图即可切换整个工作台的壁纸</span>
+          </div>
+          <span class="badge muted">{{ wallpaper.items.length }} 张可选</span>
+        </header>
+
+        <div class="cfg-body">
+          <label class="field">
+            <span class="field-label">
+              背景图片存放位置
+              <em class="field-badge">jpg / png / webp / gif</em>
+            </span>
+            <div class="db-dir-row">
+              <input
+                v-model="wallpaper.dir"
+                class="input mono"
+                :placeholder="wallpaper.defaultDir || '选择一个存放背景图的文件夹'"
+                spellcheck="false"
+                @blur="commitWallpaperDir"
+                @keyup.enter="commitWallpaperDir"
+              />
+              <button class="btn ghost sm" type="button" @click="pickWallpaperDir">
+                <Icon name="folder" :size="13" />选择…
+              </button>
+              <button
+                class="btn ghost sm"
+                type="button"
+                :disabled="wallpaper.loading"
+                @click="loadWallpapers()"
+              >
+                <Icon name="refresh" :size="13" />刷新
+              </button>
+            </div>
+            <span class="field-help">
+              换壁纸不用重启：选中记进 config.ui，下次打开还是这张。留空则用默认目录
+              {{ wallpaper.defaultDir || '（data/backgrounds）' }}。
+            </span>
+            <span v-if="!wallpaper.exists" class="field-help warn-line">
+              目录还不存在——点「添加图片」会自动建好，也可以先在磁盘上建好再点「刷新」。
+            </span>
+          </label>
+
+          <div class="wp-strip">
+            <button
+              class="wp-item default"
+              type="button"
+              :class="{ active: !wallpaper.current }"
+              title="使用程序内置壁纸"
+              @click="applyWallpaper('')"
+            >
+              <span class="wp-holder"><Icon name="sun" :size="18" /></span>
+              <em>默认</em>
+            </button>
+            <!-- 每张图外面套一层：删除按钮不能放进 .wp-item 里（button 套 button 是非法结构，
+                 Vue 会告警、点击也容易串） -->
+            <div v-for="it in wallpaper.items" :key="it.name" class="wp-cell">
+              <button
+                class="wp-item"
+                type="button"
+                :class="{ active: it.name === wallpaper.current }"
+                :title="it.name"
+                @click="applyWallpaper(it.name)"
+              >
+                <img :src="it.url" :alt="it.name" loading="lazy" />
+                <em>{{ it.name }}</em>
+              </button>
+              <button
+                class="wp-del"
+                type="button"
+                title="删除这张背景图"
+                @click.stop="askDeleteWallpaper(it.name)"
+              >
+                <Icon name="trash" :size="10" />
+              </button>
+            </div>
+            <label class="wp-add" :title="`把图片加入 ${wallpaper.dir || '默认目录'}`">
+              <Icon name="plus" :size="15" />
+              <span>添加图片</span>
+              <input type="file" accept="image/*" multiple hidden @change="addWallpaperFiles" />
+            </label>
+          </div>
+
+          <!-- 删除确认：只是一张图的取舍，不值得打断流程开弹窗，就地确认即可 -->
+          <div v-if="pendingDelete" class="wp-confirm">
+            <Icon name="trash" :size="12" />
+            <span>从磁盘删除「<b>{{ pendingDelete }}</b>」？</span>
+            <span class="wp-confirm-tip">文件会从该目录移除，之后可用「添加图片」再放回来</span>
+            <span class="wp-confirm-actions">
+              <button class="btn ghost sm" type="button" :disabled="deleting" @click="pendingDelete = ''">
+                取消
+              </button>
+              <button class="btn danger sm" type="button" :disabled="deleting" @click="confirmDeleteWallpaper">
+                {{ deleting ? '删除中…' : '删除' }}
+              </button>
+            </span>
+          </div>
+
+          <p class="field-help">
+            缩略图按文件名排序；同名图片不会被覆盖（自动加 -1 / -2）。悬停缩略图，点左上角的垃圾桶可删除这张图。
+            建议先把图压到 2560px 宽以内再放进来——背景图太大只会拖慢每次打开的速度。
+          </p>
         </div>
       </section>
 
@@ -1741,7 +1965,7 @@ const indexPct = computed(() => {
       <Icon name="info" :size="13" />
       <span>
         配置保存后热生效，无需重启；当前状态：{{ configComplete ? '必备项已配置完成' : `待配置 ${missingText || '必要项'}` }}。
-        索引范围与看板阈值修改后，相关页面会在下一次刷新时同步。
+        索引范围修改后，相关页面会在下一次刷新时同步；背景图片是点一下即时生效。
       </span>
     </footer>
 
@@ -1935,9 +2159,6 @@ const indexPct = computed(() => {
 .db-dir-row { display: flex; gap: 6px; align-items: center; }
 .db-dir-row .input { flex: 1; min-width: 0; }
 .db-dir-row .btn { flex: none; }
-.loc-bottom { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line-soft); }
-/* 看板两项：单行时不铺满整宽，避免下拉框被拉得过长 */
-.dash-row { max-width: 420px; }
 .db-file-field { margin-top: 4px; padding-top: 11px; border-top: 1px dashed var(--line-soft); }
 @media (max-width: 1080px) {
   .loc-grid { grid-template-columns: minmax(0, 1fr); }
@@ -2103,26 +2324,145 @@ p.cfg-hint { margin: 0; }
 .chip-input .input { height: 28px; font-size: 11.5px; }
 .chip-input .btn { height: 28px; }
 
-/* ---------------- 索引统计 ---------------- */
-.index-mini {
+/* ---------------- 索引统计（一行版） ----------------
+ * 原来是两组上下叠的「大数字 + 小标签」，占两行；现在压成一行小字，
+ * 把省下的高度让给「背景图片」。数字仍用 tabular-nums，扫一眼就能对上。 */
+.index-line {
   display: flex;
-  align-items: flex-end;
-  gap: 20px;
-  padding-top: 11px;
+  align-items: center;
+  gap: 16px;
+  padding-top: 10px;
   border-top: 1px solid var(--line-soft);
   flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--ink-3);
 }
-.index-mini .im { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.index-mini b {
-  font-size: 16px;
-  font-weight: 640;
+.index-line .il-item { display: inline-flex; align-items: baseline; gap: 4px; }
+.index-line b {
+  font-size: 13px;
+  font-weight: 620;
   color: var(--ink);
-  line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
-.index-mini b em { font-style: normal; font-size: 10.5px; font-weight: 500; color: var(--muted); }
-.index-mini span { font-size: 10.5px; color: var(--ink-3); }
-.index-mini .btn { margin-left: auto; }
+.index-line b em { font-style: normal; font-size: 10px; font-weight: 500; color: var(--muted); }
+.index-line .il-btn { margin-left: auto; height: 26px; }
+
+/* ---------------- 背景图片 ---------------- */
+.wp-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wp-item {
+  width: 104px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--glass-4);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.wp-item:hover { border-color: var(--blue-line); transform: translateY(-1px); }
+/* 选中：描边变蓝 + 左上角一个小勾，不铺底色（和全站「不加蒙版」一致） */
+.wp-item.active { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); }
+.wp-item.active::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12.5 4.2 4.2L19 6.8'/%3E%3C/svg%3E")
+    center / 10px no-repeat;
+}
+.wp-item img { display: block; width: 100%; height: 58px; object-fit: cover; }
+.wp-item .wp-holder {
+  height: 58px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-3);
+  background: var(--glass-3);
+}
+.wp-item em {
+  font-style: normal;
+  font-size: 10px;
+  line-height: 1.5;
+  padding: 2px 5px 3px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.wp-item.active em { color: var(--ink-2); }
+/* 缩略图外层：删除按钮的定位容器（不能塞进 .wp-item，button 里不能再套 button） */
+.wp-cell { position: relative; }
+/* 反相令牌配色：浅色主题下是深灰圆 + 白图标，深色主题下是浅灰圆 + 深图标，
+   压在任意亮度的缩略图上都看得见（不要用 glass 那种近白底，亮图上会消失） */
+.wp-del {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--ink-3);
+  color: var(--paper);
+  cursor: pointer;
+  opacity: 1;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.wp-cell:hover .wp-del { background: var(--ink-2); }
+.wp-del:hover { background: var(--red); color: #fff; }
+.wp-del:active { transform: scale(0.92); }
+/* 删除确认条：就地确认，不弹窗 */
+.wp-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--red-line);
+  border-radius: 8px;
+  background: var(--red-soft);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.wp-confirm b { font-weight: 620; color: var(--ink); word-break: break-all; }
+.wp-confirm-tip { color: var(--ink-3); font-size: 10.5px; }
+.wp-confirm-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+.wp-confirm .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+.wp-confirm .btn.danger:hover { background: var(--red); filter: brightness(0.94); }
+.wp-add {
+  width: 104px;
+  min-height: 78px;
+  border: 1px dashed var(--blue-line);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--blue-ink);
+  background: rgba(234, 242, 253, 0.35);
+  cursor: pointer;
+}
+.wp-add:hover { background: var(--blue-soft); }
+.wp-add input { display: none; }
+.warn-line { color: var(--amber-ink); }
 
 .index-progress { display: flex; flex-direction: column; gap: 5px; }
 .ip-head {

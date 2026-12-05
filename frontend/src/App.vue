@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { eventsSocket } from '@/api/ws'
-import { weeklyApi } from '@/api'
+import { wallpaperApi, weeklyApi } from '@/api'
 import { useConfigStore } from '@/stores/config'
 import { useDraftsStore } from '@/stores/drafts'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
@@ -59,6 +59,17 @@ const PAGE_NAMES: Record<string, string> = {
 const pageName = computed(() => PAGE_NAMES[String(route.name)] ?? '首页台面')
 const configOk = computed(() => !!configStore.status?.config_complete)
 
+/**
+ * 背景壁纸：设置页选中哪张就贴哪张（config.ui.wallpaper），空值回落 main.css 里的 /bg.jpg。
+ * 只改 background-image 一件事——位置（center top）与 cover 仍归 CSS 管，
+ * 换图不会把「从上往下显示」的构图又改回居中对齐。
+ */
+const wallpaperStyle = computed(() => {
+  const name = String(configStore.config?.ui?.wallpaper || '')
+  const style: Record<string, string> = {}
+  if (name) style.backgroundImage = `url("${wallpaperApi.url(name)}")`
+  return style
+})
 // 首页/终端铺满到窗口底（与知识助手面板底边齐平），主区不保留底部内边距。
 // 终端页必须铺满：.main 默认的 padding+overflow:auto 会压缩终端可视高度并叠加外层
 // 滚动条，导致 xterm fit 出的 rows 偏小、提示符贴底、滚动条行为异常（与 xterm 内层
@@ -237,7 +248,7 @@ watch(
 <template>
   <div class="app">
     <!-- 背景壁纸：底层图片虚化，上层蒙层压住亮度以保证浅色主题可读性（样式见 main.css） -->
-    <div class="app-bg" aria-hidden="true" />
+    <div class="app-bg" aria-hidden="true" :style="wallpaperStyle" />
     <div class="app-scrim" aria-hidden="true" />
 
     <!-- 左侧：个人信息 / 导航 / Vault 状态 -->

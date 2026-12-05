@@ -30,6 +30,7 @@ from app.api import (
     system,
     terminal,
     translate,
+    wallpaper,
     weekly,
 )
 from app.core import paths
@@ -206,6 +207,7 @@ def create_app() -> FastAPI:
     app.include_router(backups.router)
     app.include_router(terminal.router)
     app.include_router(repos.router)
+    app.include_router(wallpaper.router)  # /api/wallpaper（背景图片目录、列表、直出）
     app.include_router(attachments.raw_router)  # /_attachments/<年>/<name>，必须先于 SPA 兜底
     app.include_router(events.router)   # /ws/events
     app.include_router(terminal_ws.router)  # /ws/terminal/{tab_id}

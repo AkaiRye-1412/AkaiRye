@@ -218,7 +218,10 @@ a { color: inherit; text-decoration: none; }
 .app-bg {
   /* 顶部对齐：原图是 4:3 横构图，cover 到宽屏后高度会溢出很多，
      纵向居中（45%）会把人物头部切在视口外，只看到身体。
-     改成 top 后从图的顶边开始显示，头部与围巾完整落在画面里。 */
+     改成 top 后从图的顶边开始显示，头部与围巾完整落在画面里。
+     url('/bg.jpg') 只是默认图：设置页选了别的壁纸时，外壳会给这个节点加内联
+     background-image（config.ui.wallpaper → /api/wallpaper/file?name=…），只换图，
+     位置与 cover 仍由这行 CSS 决定，所以换了图也不会改回居中对齐。 */
   background: #dfe3e6 url('/bg.jpg') center top / cover no-repeat;
   filter: blur(var(--wallpaper-blur)) saturate(var(--wallpaper-saturate))
     brightness(var(--wallpaper-brightness));
