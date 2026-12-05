@@ -152,9 +152,20 @@ function shortTime(iso?: string): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
+/** 会话类操作失败时给一句人话：静默失败的表现就是「点了没反应」。 */
+function toastFail(prefix: string, e: unknown) {
+  const msg = (e as Error)?.message || '未知错误'
+  ui.toast('error', `${prefix}：${msg}`)
+}
+
 async function onNewSession() {
   if (rag.generating) return
-  await rag.newSession()
+  try {
+    await rag.newSession()
+  } catch (e) {
+    toastFail('新建会话失败', e)
+    return
+  }
   sessOpen.value = false
   draft.value = ''
   ui.toast('success', '已新建会话')
@@ -174,7 +185,13 @@ async function onClearCurrent() {
     ui.toast('info', '回答生成中，请稍后再清空')
     return
   }
-  const cleared = await rag.clearCurrentSession()
+  let cleared: number
+  try {
+    cleared = await rag.clearCurrentSession()
+  } catch (e) {
+    toastFail('清空失败', e)
+    return
+  }
   ui.toast('success', `已清空当前会话（${cleared} 条消息）`)
 }
 
@@ -187,7 +204,12 @@ async function onDeleteInline(id: number) {
     return
   }
   const wasCurrent = rag.currentSessionId === id
-  await rag.deleteSession(id)
+  try {
+    await rag.deleteSession(id)
+  } catch (e) {
+    toastFail('删除会话失败', e)
+    return
+  }
   ui.toast('success', `已删除会话「${target.title}」`)
   if (wasCurrent) {
     const next = rag.sessions[0]
@@ -251,6 +273,12 @@ const scopeHint = computed(() => {
  * - 手册来源 → 跳 M9 PDF 手册页并直接定位到引用页（#page）。
  */
 function openCitation(g: CitGroup) {
+  // 网页来源：直接开浏览器新标签（应用是本机页面，不影响当前窗口）
+  const web = g.items.find((c) => c.source_type === 'web' && c.url)
+  if (web?.url) {
+    window.open(web.url, '_blank', 'noopener,noreferrer')
+    return
+  }
   const note =
     g.items.find((c) => c.note_path && c.chunk_valid) || g.items.find((c) => !!c.note_path)
   if (note?.note_path) {
@@ -340,10 +368,25 @@ function groupCitations(list: RagCitation[]): CitGroup[] {
 
 function groupTip(g: CitGroup): string {
   const lines = [`${g.doc}（引用 ${g.nums.length} 处）`]
+  // 网页来源：把地址和发布时间放进 tooltip（站点名可能撞名，地址才是唯一标识）
+  const web = g.items.find((c) => c.source_type === 'web')
+  if (web) {
+    if (web.chapter) lines.push(web.chapter)
+    if (web.url) lines.push(web.url)
+    if (web.published) lines.push(`发布 ${web.published}`)
+    lines.push('来自联网搜索，非本机知识库')
+    return lines.join('\n')
+  }
   const chapters = g.items.map((c) => c.chapter).filter(Boolean) as string[]
   lines.push(...chapters.slice(0, 6))
   if (chapters.length > 6) lines.push(`…等 ${chapters.length} 个章节`)
   return lines.join('\n')
+}
+
+/** 能否点开：笔记/手册看块是否还在；网页只要有地址就能跳浏览器 */
+function isOpenable(g: CitGroup): boolean {
+  if (g.items[0].source_type === 'web') return g.items.some((c) => !!c.url)
+  return !!(g.items[0].note_path || g.items[0].manual_id) && g.items.some((c) => c.chunk_valid)
 }
 
 const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
@@ -472,10 +515,14 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
                 v-for="g in groupCitations(m.citations)"
                 :key="g.doc"
                 class="cit"
-                :class="{ link: (g.items[0].note_path || g.items[0].manual_id) && g.items.some((c) => c.chunk_valid) }"
+                :class="{
+                  link: isOpenable(g),
+                  web: g.items[0].source_type === 'web',
+                }"
                 :title="groupTip(g)"
                 @click="openCitation(g)"
               >
+                <Icon v-if="g.items[0].source_type === 'web'" name="external" :size="10" />
                 <span class="cit-name">{{ g.doc }}</span>
                 <span
                   v-if="g.items[0].note_path && !g.items.some((c) => c.chunk_valid)"
@@ -873,6 +920,9 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 }
 .cit.link { cursor: pointer; }
 .cit.link:hover { border-color: var(--blue-line); background: var(--blue-soft); color: var(--blue-ink); }
+/* 网页来源（联网兜底）：虚线边 + 外链图标，与本地手册/笔记一眼区分 */
+.cit.web { border-style: dashed; border-color: var(--line); }
+.cit.web .cit-name { max-width: 170px; }
 .cit-name { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cit-stale { font-size: 10px; color: var(--amber-ink); }
 

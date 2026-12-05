@@ -229,6 +229,35 @@ export const wallpaperApi = {
   url: (name: string) => `/api/wallpaper/file?name=${encodeURIComponent(name)}`,
 }
 
+export interface SearchTestResult {
+  ok: boolean
+  provider?: string
+  count?: number
+  elapsed_ms?: number
+  first?: { title: string | null; url: string | null; site: string | null } | null
+  error?: string
+}
+
+/**
+ * 联网兜底（博查）：只在本地知识库零命中时由后端自动调用一次。
+ * 前端只负责配置 + 连通性测试（可先测后存，Key 留空 = 用已保存的）。
+ */
+export const searchApi = {
+  /** 当前状态（不触发任何外部调用） */
+  status: () =>
+    http.get<{
+      enabled: boolean
+      ready: boolean
+      provider: string
+      api_key_set: boolean
+      count: number
+      max_chars: number
+      freshness: string
+    }>('/api/search/status'),
+  test: (body: { query?: string; api_key?: string; base_url?: string }) =>
+    http.post<SearchTestResult>('/api/search/test', body),
+}
+
 export const draftsApi = {
   list: () => http.get<DraftItem[]>('/api/drafts'),
   read: (path: string) => http.get<DraftItem>(`/api/drafts/content?path=${encodeURIComponent(path)}`),
@@ -265,7 +294,8 @@ export const weeklyApi = {
 
 export interface RagCitation {
   seq: number
-  source_type: 'note' | 'manual'
+  /** web = 联网兜底（博查）来的网页来源，与本地手册/笔记引用同一套角标编号 */
+  source_type: 'note' | 'manual' | 'web'
   source_name: string
   chapter: string | null
   page: number | null
@@ -273,6 +303,10 @@ export interface RagCitation {
   note_path: string | null
   manual_id: number | null
   chunk_valid: boolean
+  /** 仅 source_type='web'：原文地址（点角标跳浏览器） */
+  url?: string | null
+  /** 仅 source_type='web'：发布时间 YYYY-MM-DD，可能为空 */
+  published?: string | null
 }
 
 export interface RagMessage {

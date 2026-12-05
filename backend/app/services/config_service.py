@@ -79,6 +79,23 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
     # 不该因为清了浏览器缓存、换了端口就回到默认图。
     "ui": {"wallpaper_dir": "", "wallpaper": ""},
     "backup": {"dir": "", "keep": 7},
+    # 联网搜索（设置页「联网搜索」）：本地知识库零命中时才调用一次，按次计费（博查）。
+    # enabled 关闭 = 完全不联网；api_key 留空 = 未配置（与 llm 同一套掩码语义）。
+    # count 返回条数 / max_chars 单条正文截断 / freshness 时间范围 / base_url 留空走官方地址。
+    "search": {
+        "enabled": False,
+        "provider": "bocha",
+        "api_key": "",
+        "base_url": "",
+        "count": 8,
+        "max_chars": 1200,
+        "timeout": 20,
+        "freshness": "noLimit",
+        # 屏蔽站点（逗号分隔，按域名后缀匹配）：文档分享站只有试读片段，正文抓不全，
+        # 实测一条查询 8 条里 5 条是豆丁/原创力/道客，把真正有用的资料挤掉了。
+        "block_sites": "docin.com, book118.com, doc88.com, renrendoc.com, taodocs.com, "
+                       "wenku.baidu.com, 11467.com, huangye88.com",
+    },
     # 快捷键（前端「快捷键」弹窗可改；组合键存规范字符串，形如 Ctrl+K / Alt+1）
     # cycle_scope 切换检索范围 / open_terminal 打开终端 / toggle_dock 知识助手⇄草稿箱
     # close_dock 收起右侧面板 / save_note 保存笔记
@@ -177,7 +194,7 @@ def save_many(conn, patch: dict[str, Any]) -> list[str]:
     emb_model_changed: tuple[str, str] | None = None
 
     for key, value in patch.items():
-        if key in ("llm", "embedding") and isinstance(value, dict):
+        if key in ("llm", "embedding", "search") and isinstance(value, dict):
             old = current.get(key, {})
             if not value.get("api_key") or value.get("api_key") == API_KEY_MASK:
                 # 掩码/空值 = 保留原密钥，密钥永不被前端写回
@@ -273,7 +290,7 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _mask_secrets(cfg: dict[str, Any]) -> None:
-    for key in ("llm", "embedding"):
+    for key in ("llm", "embedding", "search"):
         section = cfg.get(key, {})
         api_key = section.get("api_key") or ""
         section["api_key_masked"] = API_KEY_MASK if api_key else ""

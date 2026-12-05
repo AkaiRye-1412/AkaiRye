@@ -104,8 +104,20 @@ GLOSSARY: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # 保存参数
     (("保存参数", "掉电保存", "断电保存", "写入flash"),
      ("save parameters", "flash", "NVRAM")),
+    # 实时状态 / 监视（松下「怎么看 CS 的实时状态」= 看 I/O 监视器）
+    (("实时状态", "实时监视", "状态监视", "状态监控", "监视器", "实时监控", "状态显示"),
+     ("real-time status", "status monitor", "monitor display", "statusword")),
     # 单位
     (("单位换算", "用户单位", "工程单位"), ("user unit", "unit conversion", "scale")),
+)
+
+# 缩写词：GLOSSARY 是纯子串匹配，"cs" 会命中 css / crs_stat / vcs 这类无关写法，
+# 只能单独用词边界正则。CS 在伺服语境里是 Chip Select（编码器片选信号），
+# 而公共搜索会把它当计算机领域的 CS——联网查询必须显式带领域词，
+# 否则博查按「cs 实时状态」返回的是 Oracle RAC crs_stat、华为交换机 CSS。
+_ABBREV_TERMS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"(?<![a-z0-9])cs(?![a-z0-9])"), ("chip select", "CS signal")),
+    (re.compile(r"(?<![a-z0-9])hall(?![a-z0-9])"), ("hall sensor", "hall signal")),
 )
 
 _SYSTEM = (
@@ -148,9 +160,22 @@ def has_cjk(text: str) -> bool:
 # ---- 术语表 -------------------------------------------------------------------
 
 def glossary_terms(text: str) -> list[str]:
-    """术语表命中：返回英文词条（按概念分组展开后拍平，最多 MAX_TERMS 个）。"""
+    """术语表命中：返回英文词条（按概念分组展开后拍平，最多 MAX_TERMS 个）。
+
+    缩写组（`_ABBREV_TERMS`）**排在前面**：它们最容易被公共搜索误解（CS → 计算机），
+    而联网查询只取前两个词（`topic_carry.build_query`），消歧词必须排在最前。
+    """
     out: list[str] = []
     used: set[str] = set()
+    low = text.lower()
+    for pat, terms in _ABBREV_TERMS:
+        if not pat.search(low):
+            continue
+        for t in terms:
+            if t.lower() in used:
+                continue
+            used.add(t.lower())
+            out.append(t)
     for cn_words, en_terms in GLOSSARY:
         if not any(w and w in text for w in cn_words):
             continue
@@ -162,6 +187,25 @@ def glossary_terms(text: str) -> list[str]:
         if len(out) >= MAX_TERMS * 2:   # 概念多得离谱时收一收，别把召回摊薄
             break
     return out[: MAX_TERMS * 2]
+
+
+def glossary_groups(text: str) -> list[list[str]]:
+    """命中的概念组，**每组保留分组**（中文键 + 英文词）。
+
+    与 `glossary_terms` 的区别：那个拍平成英文词给 FTS 用；这个给「本地片段到底
+    覆盖了问题里的哪几个概念」用。用户问「PLC 的探针回零」，本地命中 6 个块全是
+    PLC 章节概览（精排 0.818，因为 PLC 这个大字对上了），可里面 probe/latch/探针/回零
+    一个都没有——**命中大词不等于答得上**，得分高也看不出来。
+    调用方（rag_service）拿每组去片段里找，缺任意一组就按未命中处理、转联网。
+
+    只走内置术语表：LLM 扩展的词序和分组都不可靠，拿它判覆盖会误判。
+    """
+    out: list[list[str]] = []
+    for cn_words, en_terms in GLOSSARY:
+        hit = [w for w in cn_words if w and w in text]
+        if hit:
+            out.append([*hit, *en_terms])
+    return out
 
 
 # ---- LLM 兜底 -----------------------------------------------------------------

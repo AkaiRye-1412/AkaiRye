@@ -15,6 +15,7 @@ import {
   kbApi,
   ollamaApi,
   reposApi,
+  searchApi,
   wallpaperApi,
   type Brand,
   type KbStats,
@@ -59,6 +60,19 @@ const llm = reactive({
   thinking: false,
 })
 const embedding = reactive({ mode: 'cloud', provider: '', api_key: '', model: '', dim: 0 })
+
+/** 联网兜底（博查）：本地零命中时才用，按次计费——默认关闭，需自己填 Key 打开 */
+const search = reactive({
+  enabled: false,
+  provider: 'bocha',
+  api_key: '',
+  count: 8,
+  max_chars: 1200,
+  freshness: 'noLimit',
+  block_sites:
+    'docin.com, book118.com, doc88.com, renrendoc.com, taodocs.com, wenku.baidu.com',
+})
+const showSearchKey = ref(false)
 
 /** 云端 / 本地各一套「已保存」的 provider/model/dim/api_key，切换时据此恢复，互不覆盖 */
 type EmbProfile = { provider: string; model: string; dim: number }
@@ -601,6 +615,23 @@ function retrievalPayload() {
   }
 }
 
+/** 联网兜底表单 → 落库值（与后端 search_params 同一套钳制口径） */
+function searchPayload() {
+  const clamp = (v: unknown, lo: number, hi: number, def: number) => {
+    const n = Number(v)
+    return Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : def))
+  }
+  return {
+    enabled: !!search.enabled,
+    provider: search.provider || 'bocha',
+    api_key: search.api_key.trim(),
+    count: Math.round(clamp(search.count, 1, 20, 8)),
+    max_chars: Math.round(clamp(search.max_chars, 200, 4000, 1200)),
+    freshness: search.freshness,
+    block_sites: search.block_sites.trim(),
+  }
+}
+
 /** 恢复默认值（仅改表单，仍需顶部保存才落库） */
 function resetRetrieval() {
   Object.assign(retrieval, { ...RETRIEVAL_DEFAULTS })
@@ -633,6 +664,7 @@ function snapshot() {
     dbFile: dbFileDir.value.trim(),
     dashboard: JSON.stringify(dashboardPayload()),
     retrieval: JSON.stringify(retrievalPayload()),
+    search: JSON.stringify(searchPayload()),
   }
 }
 
@@ -644,6 +676,7 @@ const applied = ref<Record<SectionKey, string>>({
   dbFile: '',
   dashboard: '',
   retrieval: '',
+  search: '',
 })
 
 const dirty = computed(() => {
@@ -655,6 +688,7 @@ const dirty = computed(() => {
     dbFile: now.dbFile !== applied.value.dbFile,
     dashboard: now.dashboard !== applied.value.dashboard,
     retrieval: now.retrieval !== applied.value.retrieval,
+    search: now.search !== applied.value.search,
   }
 })
 
@@ -713,9 +747,19 @@ function syncFromStore() {
     catalog_expand: c.retrieval?.catalog_expand ?? RETRIEVAL_DEFAULTS.catalog_expand,
     catalog_llm: c.retrieval?.catalog_llm ?? RETRIEVAL_DEFAULTS.catalog_llm,
   })
+  Object.assign(search, {
+    enabled: c.search?.enabled === true,
+    provider: c.search?.provider || 'bocha',
+    api_key: '',
+    count: c.search?.count ?? 8,
+    max_chars: c.search?.max_chars ?? 1200,
+    freshness: c.search?.freshness ?? 'noLimit',
+    block_sites: c.search?.block_sites ?? '',
+  })
   applied.value = snapshot()
   showLlmKey.value = false
   showEmbKey.value = false
+  showSearchKey.value = false
 }
 
 /** 路径表单：新多位置字段优先；为空时用旧单值字段推导出「当前生效位置」预填，避免界面空白 */
@@ -861,6 +905,12 @@ async function saveAll() {
         saveNote = '检索参数已热生效；切分参数只对之后的索引/重建生效'
       })
     }
+    if (dirty.value.search) {
+      await step('联网搜索', async () => {
+        await configStore.save({ search: searchPayload() })
+        search.api_key = ''
+      })
+    }
 
     // 以服务端返回为准重建表单（掩码密钥会被清掉，维度等读回）
     await configStore.load()
@@ -898,6 +948,33 @@ function onProviderChange() {
 
 const llmTest = reactive({ running: false, ok: null as boolean | null, text: '' })
 const embTest = reactive({ running: false, ok: null as boolean | null, text: '' })
+const searchTest = reactive({ running: false, ok: null as boolean | null, text: '' })
+
+/** 联网搜索测试：不保存也能测（表单里的 Key 直接带过去），成功回一条真实命中 */
+async function testSearch() {
+  searchTest.running = true
+  searchTest.ok = null
+  searchTest.text = ''
+  try {
+    const r = await searchApi.test({
+      query: 'ACS 伺服驱动器 报警代码',
+      api_key: search.api_key.trim(),
+    })
+    if (r.ok) {
+      searchTest.ok = true
+      const first = r.first ? ` · 首条「${r.first.site || r.first.title}」` : ''
+      searchTest.text = `连通正常 · ${r.elapsed_ms} ms · 命中 ${r.count} 条${first}`
+    } else {
+      searchTest.ok = false
+      searchTest.text = r.error || '连通失败'
+    }
+  } catch (e) {
+    searchTest.ok = false
+    searchTest.text = (e as Error).message
+  } finally {
+    searchTest.running = false
+  }
+}
 
 async function testLlm() {
   llmTest.running = true
@@ -1679,6 +1756,159 @@ const indexPct = computed(() => {
           </p>
           <p v-for="h in retrievalHints" :key="h" class="cfg-hint ret-hint">
             <Icon name="info" :size="12" />{{ h }}
+          </p>
+        </div>
+      </section>
+
+      <!-- ==================== 联网搜索 ==================== -->
+      <section class="card cfg-card">
+        <header class="cfg-head">
+          <div class="cfg-ic green"><Icon name="search" :size="17" /></div>
+          <div class="cfg-head-text">
+            <h3>联网搜索</h3>
+            <span>本地知识库零命中时兜底 · 博查 Web Search</span>
+          </div>
+          <span
+            class="badge"
+            :class="search.enabled && cfg.search?.api_key_set ? 'ok-soft' : 'warn'"
+          >
+            {{ search.enabled ? (cfg.search?.api_key_set ? '已启用' : '缺 Key') : '已关闭' }}
+          </span>
+        </header>
+        <div class="cfg-body">
+          <label class="field rerank-toggle">
+            <span class="field-label">零命中时联网</span>
+            <div class="toggle-row">
+              <button
+                class="seg-btn"
+                type="button"
+                :class="{ active: search.enabled }"
+                @click="search.enabled = !search.enabled"
+              >
+                {{ search.enabled ? '已启用' : '已关闭' }}
+              </button>
+              <span class="cfg-hint">
+                只有本地一条都没检索到时才调用一次；按次计费（约 ¥0.036/次）。
+                关闭后完全不联网
+              </span>
+            </div>
+          </label>
+
+          <div class="cfg-row">
+            <label class="field">
+              <span class="field-label">服务商</span>
+              <select v-model="search.provider" class="input">
+                <option value="bocha">博查 Web Search</option>
+              </select>
+            </label>
+            <label class="field narrow">
+              <span class="field-label">返回条数</span>
+              <input
+                v-model.number="search.count"
+                class="input mono"
+                type="number"
+                min="1"
+                max="20"
+                step="1"
+                inputmode="numeric"
+              />
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">
+              API Key
+              <em class="field-badge">仅本机保存</em>
+            </span>
+            <div class="input-wrap">
+              <input
+                v-model="search.api_key"
+                class="input mono"
+                :type="showSearchKey ? 'text' : 'password'"
+                :placeholder="
+                  cfg.search?.api_key_set
+                    ? `已设置（${cfg.search?.api_key_masked}）· 留空不修改`
+                    : '尚未设置'
+                "
+                autocomplete="new-password"
+                spellcheck="false"
+              />
+              <button
+                class="icon-btn inner"
+                type="button"
+                :title="showSearchKey ? '隐藏' : '显示'"
+                @click="showSearchKey = !showSearchKey"
+              >
+                <Icon :name="showSearchKey ? 'eyeOff' : 'eye'" :size="15" />
+              </button>
+            </div>
+          </label>
+
+          <div class="cfg-row">
+            <label class="field">
+              <span class="field-label">时间范围</span>
+              <select v-model="search.freshness" class="input">
+                <option value="noLimit">不限</option>
+                <option value="oneYear">一年内</option>
+                <option value="oneMonth">一个月内</option>
+                <option value="oneWeek">一周内</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">
+                单条正文截断
+                <em class="field-badge">200–4000 字</em>
+              </span>
+              <div class="input-suffix">
+                <input
+                  v-model.number="search.max_chars"
+                  class="input mono"
+                  type="number"
+                  min="200"
+                  max="4000"
+                  step="100"
+                  inputmode="numeric"
+                  title="每条网页摘要最多带多少字进 prompt；太长会挤掉本地资料"
+                />
+                <em>字</em>
+              </div>
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">
+              屏蔽站点
+              <em class="field-badge">逗号分隔 · 可留空</em>
+            </span>
+            <input
+              v-model="search.block_sites"
+              class="input mono"
+              placeholder="docin.com, book118.com"
+              spellcheck="false"
+              title="文档分享站只有试读片段，正文抓不全还会挤掉有用结果；按域名后缀匹配"
+            />
+          </label>
+
+          <div class="cfg-actions">
+            <button class="btn ghost sm" :disabled="searchTest.running" @click="testSearch">
+              <Icon name="zap" :size="13" />
+              <span>{{ searchTest.running ? '测试中…' : '测试连接' }}</span>
+            </button>
+            <span
+              v-if="searchTest.ok !== null"
+              class="test-result"
+              :class="searchTest.ok ? 'ok' : 'bad'"
+            >
+              <span class="dot" :class="searchTest.ok ? 'ok' : 'err'" />{{ searchTest.text }}
+            </span>
+            <span v-else class="cfg-hint">
+              <Icon name="info" :size="12" />网页来源单独分组，不影响手册角标
+            </span>
+          </div>
+
+          <p class="field-help">
+            本地优先：手册/笔记命中时<strong>绝不联网</strong>；兜底时角标顺序仍是「本地片段在前、网页在后」，
+            回答里会点明网站名。网页内容只作补充，与手册冲突以手册为准。
           </p>
         </div>
       </section>

@@ -163,6 +163,16 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v12 完成（附件元数据 attachment：内容寻址，读取不依赖本表）")
 
+    if 14 not in applied:
+        # 联网兜底的网页来源（博查）：本地零命中时才写入，单开表避免动 rag_citation 的 CHECK。
+        conn.executescript(_WEB_CITATION_V14_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (14, 'rag_web_citation', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v14 完成（联网来源 rag_web_citation）")
+
 
 # v3：M7 存量整理（03 文档 6 章三期表预留的落位）。
 # - cleanup_item.before_content 保存执行前的完整原文，回滚按字节还原（只写头部 ≠ 只回滚头部：
@@ -279,6 +289,30 @@ CREATE TABLE IF NOT EXISTS attachment (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attachment_created ON attachment (created_at);
+"""
+
+
+# v14：联网兜底的网页来源（博查）。
+# 编号说明：v13 已被「retrieval_log_second_hop」占用（实际库 2026-12-03 就应用了），
+# 这里必须往后排，否则新库会跳建这张表。
+# 为什么不并进 rag_citation：那张表的 source_type 带 CHECK (note|manual)，SQLite 改 CHECK
+# 只能重建整表；而网页来源的字段也不同（有 url / 站点名 / 发布时间，没有 chunk_id / 页码）。
+# 单开一张表 = 只新增、不动存量引用数据，回滚也只需删表。
+# seq 与 rag_citation 共用同一套编号（本地片段 1..n 在前，网页 n+1.. 在后），
+# 前端合并展示时按 seq 排序即可还原回答里的角标顺序。
+_WEB_CITATION_V14_SQL = """
+CREATE TABLE IF NOT EXISTS rag_web_citation (
+    id           INTEGER PRIMARY KEY,
+    message_id   INTEGER NOT NULL REFERENCES rag_message (id),
+    seq          INTEGER NOT NULL,
+    site_name    TEXT NOT NULL,               -- 站点名（博查 siteName），展示用
+    url          TEXT NOT NULL,               -- 原文地址，点角标跳浏览器
+    title        TEXT,                        -- 网页标题
+    snippet      TEXT NOT NULL,               -- 正文摘要前 200 字
+    published_at TEXT,                        -- 发布时间（YYYY-MM-DD，可能为空）
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rag_web_citation_message ON rag_web_citation (message_id, seq);
 """
 
 

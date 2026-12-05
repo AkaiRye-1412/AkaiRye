@@ -22,7 +22,10 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from app.services import branding, catalog, config_service, indexer, query_expand, reranker, textutil
+from app.services import (
+    branding, catalog, config_service, indexer, query_expand, reranker, search_service, textutil,
+    topic_carry,
+)
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,12 @@ CATALOG_WEIGHT = 1.2
 # 的配额挤掉（实测「位置触发」选中了 PEG 两节，却被同文档的无关变量块占了名额）。
 # 只前置这么多，是因为 LLM 也可能选错，留下的交给精排裁决。
 CATALOG_PRIORITY = 4
+
+# 「本地命中了但明显不相关」的精排分闸（2026-12-05）：真命中的实测区间是 0.63~1.00，
+# 而「库里有这家品牌的手册、但没这条内容」只有 0.03~0.37（高创参数表答 E01 两次实测
+# 0.153 / 0.373）。低于这条线按未命中处理，交给联网兜底——比让模型照着不相干的段落硬凑要诚实。
+# 阈值留了 0.13 的余量：判错的代价只是多花一次搜索（约 3 分），而判漏会答错设备。
+WEAK_HIT_RERANK = 0.5
 DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
 
 # 跨产品覆盖（多手册问答）：同一功能在不同产品手册里名称/写法不同（ACSPL 的 JOG、
@@ -144,12 +153,24 @@ def rename_session(conn, session_id: int, title: str) -> dict | None:
     return dict(row)
 
 
+def _delete_message_refs(conn, session_id: int) -> None:
+    """删除会话内消息前，先清掉指向它们的引用表（api-rules 禁级联，OQ-08）。
+
+    两张表都要清：`rag_citation`（本地来源）和 `rag_web_citation`（v14 网页来源）。
+    漏掉后者时 `DELETE FROM rag_message` 会撞 FOREIGN KEY constraint failed，
+    表现为「清空」按钮点了没反应（后端 500）——2026-12-06 用户实测。
+    """
+    ids = "SELECT id FROM rag_message WHERE session_id=?"
+    try:
+        conn.execute(f"DELETE FROM rag_web_citation WHERE message_id IN ({ids})", (session_id,))
+    except sqlite3.OperationalError:
+        pass                      # 老库还没迁到 v14：没有这张表，跳过
+    conn.execute(f"DELETE FROM rag_citation WHERE message_id IN ({ids})", (session_id,))
+
+
 def _delete_session_tx(conn, session_id: int) -> bool:
     """单事务 citation → message → session（api-rules 禁级联，OQ-08）。"""
-    conn.execute(
-        "DELETE FROM rag_citation WHERE message_id IN (SELECT id FROM rag_message WHERE session_id=?)",
-        (session_id,),
-    )
+    _delete_message_refs(conn, session_id)
     conn.execute("DELETE FROM rag_message WHERE session_id=?", (session_id,))
     cur = conn.execute("DELETE FROM rag_session WHERE id=?", (session_id,))
     return cur.rowcount > 0
@@ -177,10 +198,7 @@ def clear_session_messages(conn, session_id: int) -> int | None:
     """
     if conn.execute("SELECT 1 FROM rag_session WHERE id=?", (session_id,)).fetchone() is None:
         return None
-    conn.execute(
-        "DELETE FROM rag_citation WHERE message_id IN (SELECT id FROM rag_message WHERE session_id=?)",
-        (session_id,),
-    )
+    _delete_message_refs(conn, session_id)
     cur = conn.execute("DELETE FROM rag_message WHERE session_id=?", (session_id,))
     conn.execute("UPDATE rag_session SET updated_at=? WHERE id=?", (_now(), session_id))
     conn.commit()
@@ -245,6 +263,23 @@ def citations_of_message(conn, message_id: int) -> list[dict]:
             "SELECT 1 FROM chunk WHERE id=?", (d["chunk_id"],)
         ).fetchone() is not None
         out.append(d)
+    # 网页来源（v13）：与本地引用同一套字段形状，前端只需多认一个 source_type='web'
+    try:
+        web_rows = conn.execute(
+            "SELECT seq, site_name, url, title, snippet, published_at"
+            " FROM rag_web_citation WHERE message_id=? ORDER BY seq",
+            (message_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:  # 老库尚未迁移 v13：按无网页来源处理
+        web_rows = []
+    for r in web_rows:
+        out.append({
+            "seq": r["seq"], "source_type": "web", "source_name": r["site_name"],
+            "chapter": r["title"], "page": None, "snippet": r["snippet"],
+            "note_path": None, "manual_id": None, "chunk_id": None,
+            "url": r["url"], "published": r["published_at"], "chunk_valid": True,
+        })
+    out.sort(key=lambda d: d["seq"])
     return out
 
 
@@ -1220,8 +1255,15 @@ SYSTEM_PROMPT = (
     "要把该子项的语法、参数、取值、例子讲全，不要只泛泛提一句；\n"
     "1b. 品牌沿用：会话里已经明确过品牌（用户说过\"ACS 的…\"、或选了品牌范围）时，"
     "后续回答默认仍限这个品牌；只有本轮点名了别的品牌、或要求\"对比/各品牌/区别\"才切换；\n"
+    "1c. 设备沿用：上一轮问的是某台具体设备/型号（如\"松下 A6L\"），本轮只说问题、"
+    "没点名设备时（如\"检测编码器位置反了，报警是什么\"），默认仍是那台设备；"
+    "本轮资料若只有其它品牌的内容（如 ACS 手册讲 #ENC），不得把它当作该设备的依据，"
+    "要说明\"资料里没有该设备的信息\"，有网络来源则以网络来源为准；\n"
     "2. 事实依据仅来自本次提供的编号资料或对话历史中已检索过的资料；"
     "引用本次资料时在句末标注来源角标如 [1][2]（编号即资料编号）；\n"
+    "2a. 资料中标「网络」的条目来自互联网（非本机手册/笔记）：引用时除角标外，"
+    "还要在句中点明来源网站（如\"据 XXX 站介绍\"）；它与手册/笔记冲突时以手册/笔记为准，"
+    "也不要用网络资料补充资料里没有的具体参数、型号或数值；\n"
     "3. 若资料来自多本不同产品的手册，按手册分组说明：同一功能在不同产品里"
     "指令名/写法可能不同（如一本叫 JOG，另一本叫 J），要分别给出各自的手册名、"
     "指令写法、语法、参数与取值范围，并指出差异；不要只讲其中一本，也不要因为"
@@ -1249,11 +1291,110 @@ def _load_history(conn, session_id: int, before_id: int, limit: int | None = Non
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
-def _compose_user(question: str, chunks: list[dict]) -> str:
+def _weak_hit(chunks: list[dict], result: dict) -> bool:
+    """本地命中了、但精排分低到说明不了问题（库里有这个品牌，只是没这条内容）。
+
+    目录映射（catalog）命中的块分数天然偏低（跨语言 0.2~0.6），它们是「按语义猜到的
+    章节」，不能因为分数低就判成未命中——那会把「位置触发 → PEG」这类最好的召回也丢掉。
+    """
+    if not chunks or not result.get("reranked") or result.get("catalog"):
+        return False
+    top = max((float(c.get("rerank_score") or 0) for c in chunks), default=0.0)
+    return top < WEAK_HIT_RERANK
+
+
+def _concept_missing(chunks: list[dict], groups: list[list[str]]) -> bool:
+    """问题里的概念有没有一组在本地片段里**完全找不到**。
+
+    精排只对「大词」敏感，看不出「命中大词但没答到点上」：
+    用户问「plc 的探针回零怎么使用」，本地 6 条全是 PLC 章节概览（6.4.12 PLC / PLC 调用
+    BASIC），top rerank **0.818**，可 probe/latch/REGIST/探针/回零 一个都没出现——
+    模型只能照着 PLC 章节讲，答不了探针回零。
+    这种「分数很高但概念没覆盖」是 `_weak_hit` 的盲区（它只看分数阈值）。
+
+    groups 来自 `query_expand.glossary_groups()`（内置术语表，分组可靠）；
+    组内任一词（中文键或英文词）出现在片段里就算覆盖。
+    """
+    if not chunks or not groups:
+        return False
+    blob = " ".join(
+        f"{c.get('content') or ''} {c.get('title_path') or ''} {c.get('manual_name') or ''}"
+        for c in chunks
+    ).lower()
+    return any(not any(str(w).lower() in blob for w in g) for g in groups)
+
+
+def _drop_uncovered(chunks: list[dict], groups: list[list[str]]) -> list[dict]:
+    """丢掉「一个概念词都没有」的片段——它们只是命中了大词（PLC），答不到点上。
+
+    概念缺失时不能只联网不清理本地：那 6 条 PLC 章节概览会跟着网络结果一起进 prompt，
+    模型照样照着它们讲 PLC，用户看到的还是同一份错答案。
+    """
+    if not groups:
+        return chunks
+    kept = []
+    for c in chunks:
+        blob = " ".join(str(c.get(k) or "") for k in
+                        ("content", "title_path", "manual_name")).lower()
+        if any(any(str(w).lower() in blob for w in g) for g in groups):
+            kept.append(c)
+    return kept
+
+
+def _device_missing(conn, tokens: list[str]) -> bool:
+    """知识库里有没有这台设备的资料（手册名/品牌、笔记品牌/路径/标题）。
+
+    只在「本地片段顺带提到了它」时才来问这个问题：库里连一本手册、一条笔记都没有，
+    那片段里出现的设备名多半是别的品牌手册在举例（正运动手册拿松下伺服讲限位电平）。
+    """
+    if not tokens:
+        return False
+    for tok in tokens:
+        for form in topic_carry.alt_forms(tok):
+            pat = f"%{form.lower()}%"
+            row = conn.execute(
+                "SELECT 1 FROM manual WHERE lower(name) LIKE ? OR lower(coalesce(brand,'')) LIKE ? "
+                "UNION ALL SELECT 1 FROM note_brand WHERE lower(brand) LIKE ? "
+                "UNION ALL SELECT 1 FROM note_file "
+                "WHERE lower(path) LIKE ? OR lower(coalesce(note_title,'')) LIKE ? "
+                "LIMIT 1", (pat,) * 5,
+            ).fetchone()
+            if row:
+                return False
+    return True
+
+
+def _compose_user(question: str, chunks: list[dict], subject: list[str] | None = None,
+                  off_device: list[str] | None = None) -> str:
     parts = []
+    if subject:
+        # 跨轮承接（2026-12-05）：本轮没点名设备，但上一轮明确过（松下 A6L）。
+        # 有这句模型才知道「这是同一台设备的追问」，否则只看到一堆别的品牌的手册段落。
+        parts.append(
+            f"（本轮承接上一轮讨论的设备：{'、'.join(subject)}。"
+            f"下方资料若属于其它设备，不得当作该设备的依据。）\n"
+        )
+    if off_device:
+        # 本地捞到的片段一条都没提到本轮设备（2026-12-05）：先明确告诉模型，
+        # 否则它会照着手册里别的品牌讲得头头是道（实测：问松下答 ACS 的报警码）。
+        parts.append(
+            f"（注意：本次检索到的片段没有一条提到「{'、'.join(off_device)}」，"
+            f"它们属于其它设备，不得当作该设备的依据。若网络条目为空或同样无关，"
+            f"就直接说明知识库中没有该设备的资料，不要用这些片段作答。）\n"
+        )
     if chunks:
-        parts.append("以下是本次知识库检索到的资料片段：\n")
+        has_web = any(c.get("source_type") == "web" for c in chunks)
+        parts.append(
+            "以下是本次检索到的资料片段（标「网络」的条目来自互联网，不是本机知识库）：\n"
+            if has_web else "以下是本次知识库检索到的资料片段：\n"
+        )
         for i, c in enumerate(chunks, 1):
+            if c.get("source_type") == "web":
+                # 网页来源：站点名 + 发布时间 + 原文地址（模型被要求点名网站）
+                site = c.get("site_name") or "网络"
+                pub = f"（{c['published']}）" if c.get("published") else ""
+                parts.append(f"[{i}] 来源：网络 · {site}{pub} {c.get('url') or ''}\n{c['content']}\n")
+                continue
             if c.get("manual_id"):
                 src = f"手册《{c.get('manual_name') or c['manual_id']}》"
                 if c.get("page"):
@@ -1269,11 +1410,14 @@ def _compose_user(question: str, chunks: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None = None) -> list[dict]:
+def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None = None,
+                  subject: list[str] | None = None,
+                  off_device: list[str] | None = None) -> list[dict]:
     """多轮 prompt：system（溯源规则）+ 会话历史（上下文记忆）+ 本次资料与问题。"""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(history or [])
-    messages.append({"role": "user", "content": _compose_user(question, chunks)})
+    messages.append({"role": "user",
+                     "content": _compose_user(question, chunks, subject, off_device)})
     return messages
 
 
@@ -1352,6 +1496,29 @@ def _insert_citations(conn, message_id: int, chunks: list[dict]) -> None:
                 if attempt == 2:
                     raise
                 time.sleep(0.4 * (attempt + 1))
+
+
+def _insert_web_citations(conn, message_id: int, chunks: list[dict], start_seq: int) -> None:
+    """网页来源落库（v13 的 rag_web_citation）。
+
+    seq 接着本地片段往下排（本地 1..n，网页 n+1..），与 prompt 里的 [i] 编号一一对应，
+    前端把两张表按 seq 合并就能还原角标顺序。
+    """
+    now = _now()
+    for seq, c in enumerate(chunks, start_seq):
+        conn.execute(
+            "INSERT INTO rag_web_citation (message_id, seq, site_name, url, title, snippet,"
+            " published_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                message_id, seq,
+                (c.get("site_name") or "网络")[:80],
+                (c.get("url") or "")[:500],
+                (c.get("title") or "")[:200],
+                (c.get("content") or "")[:200],
+                c.get("published") or None,
+                now,
+            ),
+        )
 
 
 def _finish_message(conn, message_id: int, session_id: int, content: str, model_id: str) -> None:
@@ -1532,6 +1699,20 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             history = _load_history(conn, session_id, user_message_id, params["history_turns"])
             prevs = [m["content"] for m in history if m.get("role") == "user"][-2:]
             prev_question = " ".join(p.strip() for p in prevs if p and p.strip()) or None
+            # 跨轮主题承接（2026-12-05）：「松下 A6L…」→「检测编码器位置反了，报警是什么」。
+            # 本轮没点名设备时把上一轮的品牌/型号带进来，用于判断「本地捞到的是不是同一台设备」，
+            # 以及联网查询要搜什么。纯规则，不额外调模型。
+            prev_context = "\n".join(m["content"] for m in history[-4:] if m.get("content"))
+            subject = topic_carry.inherit(question, prevs, prev_context,
+                                          force=_needs_history_topic(question))
+            if subject:
+                logger.info("承接上一轮主题：%r → 设备 %s", question, "、".join(subject))
+            # 本轮自己点名的设备也要算进来（2026-12-05 修）：以前只看承接，
+            # 首问「松下驱动器过载报警代码是什么」自带线索却不是承接 → 判不出跑题，
+            # 本地捞到 ACS 手册照样作答、联网也不触发。型号/厂商词同样适用。
+            focus = topic_carry.subject_tokens(question) or subject
+            if focus and not subject:
+                logger.info("本轮自带设备线索：%r → %s", question, "、".join(focus))
             t_ret = time.perf_counter()
             result = retrieve(conn, question, scope, top_k=params["top_k"],
                               min_similarity=params["min_similarity"],
@@ -1544,14 +1725,97 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             if result.get("reranked"):
                 logger.info("reranker 精排：%d 候选 → 取 %d 条", result.get("rerank_candidates", 0), len(chunks))
 
-            if not chunks and not history:
-                # 首问且无命中：无上下文可依托，直接明确未找到（不浪费 LLM 调用）
-                _finish_message(conn, message_id, session_id,
-                                "知识库中未找到相关依据。请尝试调整提问范围或换用其他关键词。", "(no-hit)")
+            # 本地片段一条都没提到这台设备 → 捞到的是别的设备（实测：
+            # 松下问题捞回 ACS 手册的 #ENC），这属于「知识库搜不到」，同样要联网。
+            off_topic = bool(focus) and not topic_carry.covers(
+                topic_carry.chunk_texts(chunks), focus)
+            if not off_topic and focus and _device_missing(conn, focus):
+                # 片段里「提到了松下」不等于库里有松下资料（实测：正运动手册讲
+                # 松下伺服 Pr4.01 限位，品牌对上了、内容与过载报警毫无关系）。
+                # 库里根本没有这家厂商的手册/笔记时，一律按未命中处理。
+                off_topic = True
+                logger.info("知识库没有 %s 的资料（仅片段顺带提及），按未命中处理",
+                            "、".join(focus))
+            if off_topic:
+                logger.info("本地 %d 条片段与设备（%s）无关，按未命中处理",
+                            len(chunks), "、".join(focus))
+
+            # 问题里的具体概念没被覆盖（2026-12-06）：问「plc 的探针回零」，6 条命中块
+            # 全是 PLC 章节概览、top rerank 0.818，可 probe/latch/探针/回零 一个都没有。
+            # 分数高不代表答得上，这里补上 `_weak_hit` 看不出的那一类。
+            # catalog 命中时豁免：目录映射本来就是「按语义猜章节」，术语未必出现。
+            concept_groups = query_expand.glossary_groups(query_expand.normalize(question))
+            concept_missing = bool(chunks) and not result.get("catalog") \
+                and _concept_missing(chunks, concept_groups)
+            if concept_missing:
+                logger.info("本地 %d 条片段未覆盖问题概念（%s），按未命中处理",
+                            len(chunks), " / ".join("|".join(g[:2]) for g in concept_groups))
+
+            # 联网兜底（2026-12-05）：本地搜不到 / 捞错了设备 / 命中太弱，才花这次钱。
+            # search() 在开关关闭/未配 Key 时直接返回 []，异常也吞在里面，不阻断问答。
+            weak_hit = _weak_hit(chunks, result)
+            if weak_hit:
+                logger.info("本地命中分数过低（top rerank %.3f），按未命中处理",
+                            max((float(c.get("rerank_score") or 0) for c in chunks), default=0))
+            web_chunks: list[dict] = []
+            if not chunks or off_topic or weak_hit or concept_missing:
+                t_web = time.perf_counter()
+                web_q = topic_carry.build_query(question, focus, result.get("search_q"),
+                                                result.get("expanded"))
+                try:
+                    web_chunks = search_service.search(conn, web_q)
+                except Exception as e:  # noqa: BLE001 —— 兜底失败按没有处理
+                    logger.warning("联网兜底异常（忽略）：%s", str(e)[:160])
+                if web_chunks:
+                    logger.info("联网兜底 %r → %d 条（%.1fs）", web_q, len(web_chunks),
+                                time.perf_counter() - t_web)
+                # 联网也有「搜到一堆不相干的」：缩写歧义时博查会返回完全另一个领域的结果
+                # （松下 CS 信号 → Oracle RAC crs_stat / 华为交换机 CSS）。
+                # 一条都没提到目标设备，就当这次没搜到——喂给模型只会让它逐条否定，
+                # 最后输出「检索到 8 条但全不相干」，比直接说没找到更糟。
+                if web_chunks and focus and not topic_carry.covers(
+                        topic_carry.chunk_texts(web_chunks), focus):
+                    logger.info("联网 %d 条没有一条提到设备（%s），按未搜到处理",
+                                len(web_chunks), "、".join(focus))
+                    web_chunks = []
+            if off_topic and web_chunks:
+                # 别的设备的段落留着只会把回答带偏（模型会照着它编），有网络来源时丢掉它们；
+                # 「明确属于其它品牌」才丢，没写品牌的通用笔记（讲接线怎么查）保留下来。
+                kept = [c for c in chunks
+                        if not topic_carry.wrong_device(topic_carry.chunk_text(c), focus)]
+                if len(kept) != len(chunks):
+                    logger.info("丢掉 %d 条属于其它设备的片段，改用联网结果",
+                                len(chunks) - len(kept))
+                chunks = kept
+            if concept_missing and web_chunks:
+                # 概念缺失时同理：只命中大词的块不能跟着网络结果一起进 prompt。
+                kept = _drop_uncovered(chunks, concept_groups)
+                if len(kept) != len(chunks):
+                    logger.info("丢掉 %d 条只命中大词的片段（未覆盖问题概念）",
+                                len(chunks) - len(kept))
+                chunks = kept
+
+            if (not chunks or off_topic or concept_missing) and not web_chunks and not history:
+                # 首问且本地+联网都没命中：明确未找到（不浪费 LLM 调用）。
+                # off_topic / concept_missing 也走这里——本地那几条要么是别的设备，
+                # 要么只命中了大词（PLC）没答到具体概念（探针回零），拿来回答只会更误导。
+                web_tried = search_service.enabled(conn)
+                _finish_message(
+                    conn, message_id, session_id,
+                    "知识库中未找到相关依据" + ("，联网搜索也没有返回可用结果" if web_tried else "")
+                    + "。请尝试调整提问范围或换用其他关键词。",
+                    "(no-hit)",
+                )
                 broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True})
                 return
 
-            messages = _build_prompt(question, chunks, history)
+            # 网页条目的编号接在本地片段之后（[1..n] 本地，[n+1..] 网络），
+            # 与 _insert_web_citations 的 seq 口径一致
+            materials = chunks + web_chunks
+            # 只有「本地捞错了设备、联网也没有结果」时才提醒模型：剩下的片段跟本轮设备无关。
+            # 有网页结果时已经换成了正确的来源，不用再打这个补丁。
+            messages = _build_prompt(question, materials, history, subject,
+                                     off_device=focus if (off_topic and not web_chunks) else None)
             model_id = config_service.get_raw(conn, "llm").get("model") or "(unknown)"
             t_llm = time.perf_counter()
             acc: list[str] = []
@@ -1591,12 +1855,24 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                     conn.rollback()
                 except sqlite3.Error:
                     pass
+            # 网页来源单独一个事务：v14 表缺失/写入失败时，不能连带把本地引用一起回滚掉
+            if web_chunks:
+                try:
+                    conn.execute("BEGIN")
+                    _insert_web_citations(conn, message_id, web_chunks, len(chunks) + 1)
+                    conn.commit()
+                except sqlite3.Error as e:  # noqa: BLE001
+                    logger.warning("网页来源落库失败（正文与本地引用保留）：%s", str(e)[:160])
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
             _finish_message(conn, message_id, session_id, content, model_id)
             # 分段耗时：检索 / 生成 / 落库各占多少，出「怎么这么慢」时先看这行
             logger.info("问答耗时：检索 %.1fs + 生成 %.1fs + 落库 %.1fs",
                         elapsed_ms / 1000, t_gen - t_llm, time.perf_counter() - t_gen)
             broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True,
-                                          "chunk_count": len(chunks)})
+                                          "chunk_count": len(chunks), "web_count": len(web_chunks)})
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 —— 兜底：任何后台异常都要释放并发标记并收尾
