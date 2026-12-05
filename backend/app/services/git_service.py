@@ -234,16 +234,47 @@ def _existing_states(conn) -> dict[str, str]:
     }
 
 
+def _under_any_root(repo: str, roots: list[str]) -> bool:
+    """仓库路径是否落在某个已配置的代码根下面（Windows 路径按 normcase 比）。"""
+    rp = _norm_path(repo)
+    for root in roots:
+        rr = _norm_path(root)
+        if rp == rr or rp.startswith(rr + os.sep):
+            return True
+    return False
+
+
+def _prune_outside_roots(conn, roots: list[str]) -> list[str]:
+    """删掉不再属于任何已配置代码根的仓库记录，返回被删的路径。
+
+    为什么必须删：refresh 只 upsert「这一轮发现到的」仓库，从不删行。用户在设置里把
+    某个代码根删掉（或清空全部）之后，那一批记录会永远留在 git_repo 里，首页「项目
+    开发」和仓库页照旧显示——看起来像设置没生效。取消根目录的语义就是「这些项目不再
+    由工作台管」，记录留着只是噪音（置顶/隐藏设置一并丢弃，也符合移出范围的语义）。
+    """
+    rows = conn.execute("SELECT path FROM git_repo").fetchall()
+    stale = [r["path"] for r in rows if not _under_any_root(r["path"], roots)]
+    if stale:
+        conn.executemany("DELETE FROM git_repo WHERE path=?", [(p,) for p in stale])
+        conn.commit()
+        logger.info("清理不在任何代码根下的仓库记录：%d 个", len(stale))
+    return stale
+
+
 def refresh(conn) -> dict:
     """发现 + 读状态 + 落库。返回摘要（供接口/日志）。
 
-    每次全量重建派生状态，但保留用户置顶/隐藏设置；从磁盘上消失的仓库也保留记录
-    （用户可能在别的机器/外置盘，删掉会丢设置），只在列表里标记 missing。
+    每次全量重建派生状态，但保留用户置顶/隐藏设置；仍留在代码根下的仓库，即使这次
+    没扫到（外置盘临时掉线等）也保留记录并标 missing，不丢设置。
     """
     if not _git_available():
         raise GitUnavailable("未检测到 git，请先安装 git 并加入 PATH")
 
+    roots = configured_roots(conn)
+    pruned = _prune_outside_roots(conn, roots)
     repos = discover_repos(conn)
+    skip = removed_paths(conn)
+    repos = [r for r in repos if _norm_path(r) not in skip]  # 用户删掉的不再收回来
     states = _existing_states(conn)
     now = _utcnow()
 
@@ -259,8 +290,15 @@ def refresh(conn) -> dict:
         _upsert(conn, repo, row)
 
     conn.commit()
-    logger.info("代码仓库刷新完成：发现 %d 个仓库", len(repos))
-    return {"total": len(repos), "roots": configured_roots(conn)}
+    logger.info("代码仓库刷新完成：发现 %d 个仓库（清理 %d 个已移出根的记录）", len(repos), len(pruned))
+    # 刷新完广播一次：首页仓库条、仓库页都靠它重拉（手动刷新 / 配置变更触发时都要同步）
+    try:
+        from app.ws.events import broker  # 局部导入避免启动期环
+
+        broker.publish("repo.changed", {"refreshed": True, "total": len(repos), "pruned": len(pruned)})
+    except Exception:  # noqa: BLE001 - 广播失败不影响刷新结果
+        logger.debug("repo.changed 广播失败", exc_info=True)
+    return {"total": len(repos), "roots": roots, "pruned": len(pruned)}
 
 
 def _upsert(conn, path: str, fields: dict) -> None:
@@ -321,15 +359,56 @@ def _repo_dict(row) -> dict:
     }
 
 
+# 「删除」过的仓库路径清单（config 键 repos.removed）：不显示、也不再被扫描收回来。
+# 为什么不直接把 git_repo.display 置为 'removed'：建表时 display 有
+# CHECK (pin/normal/hidden)，加值要重建表（SQLite 改不了 CHECK）；而清单本来就是独立概念
+# ——它要跨「刷新时重建行」存活，放在 config 里正好。
+_REMOVED_KEY = "repos"
+
+
+def _norm_path(p: str) -> str:
+    return os.path.normcase(os.path.normpath(p))
+
+
+def removed_paths(conn) -> set[str]:
+    raw = config_service.get_raw(conn, _REMOVED_KEY)
+    items = raw.get("removed") if isinstance(raw, dict) else None
+    return {_norm_path(p) for p in (items or []) if isinstance(p, str) and p}
+
+
 def list_repos(conn, include_hidden: bool = False) -> list[dict]:
-    """列出仓库，置顶优先、同档按名称排序。隐藏默认不返回（前端有开关显式要）。"""
+    """列出仓库，置顶优先、同档按名称排序。
+
+    hidden 默认不返回（前端有开关显式要）；删除过的（repos.removed 里）任何时候都不返回。
+    """
     sql = "SELECT * FROM git_repo"
     params: list = []
     if not include_hidden:
         sql += " WHERE display != 'hidden'"
     sql += " ORDER BY (display='pin') DESC, (display='hidden') ASC, path ASC"
     rows = conn.execute(sql, params).fetchall()
-    return [_repo_dict(r) for r in rows]
+    skip = removed_paths(conn)
+    return [d for d in (_repo_dict(r) for r in rows) if _norm_path(d["path"]) not in skip]
+
+
+def remove_repo(conn, path: str) -> dict:
+    """从列表里删除一个仓库：删 git_repo 行 + 记进 repos.removed，磁盘文件不动。
+
+    两条都要做：只删行的话，30 分钟一次的自动刷新会把它当新仓库加回来（display 默认
+    normal，等于从「隐藏」变成「显示」）；只记清单不删行，行还在列表里占位置。
+    """
+    row = conn.execute("SELECT * FROM git_repo WHERE path=?", (path,)).fetchone()
+    if row is None:
+        raise FileNotFoundError(path)
+    item = _repo_dict(row)
+    conn.execute("DELETE FROM git_repo WHERE path=?", (path,))
+    conn.commit()
+    raw = config_service.get_raw(conn, _REMOVED_KEY)
+    old = [p for p in (raw.get("removed") or []) if isinstance(p, str) and p]
+    kept = [p for p in old if _norm_path(p) != _norm_path(path)]
+    config_service.save_many(conn, {_REMOVED_KEY: {"removed": [*kept, path]}})
+    item["display"] = "removed"
+    return item
 
 
 def set_display(conn, path: str, display: str) -> dict:
@@ -373,8 +452,7 @@ def start_periodic_refresh(conn_factory) -> None:
             try:
                 conn = conn_factory()
                 try:
-                    if not configured_roots(conn):
-                        continue
+                    # 不再「没配代码根就跳过」：根被清空时也要跑一次，好把旧记录清掉
                     result = refresh(conn)
                     logger.info("代码仓库后台刷新：%d 个仓库", result.get("total", 0))
                 finally:
@@ -392,6 +470,26 @@ def start_periodic_refresh(conn_factory) -> None:
 def stop_periodic_refresh() -> None:
     """停止后台刷新（供应用关闭时调用）。"""
     _refresh_stop.set()
+
+
+def refresh_in_background(conn_factory) -> None:
+    """后台线程刷一次（配置里的代码根变了就调它）。
+
+    必须异步：refresh 要逐个仓库跑 git 命令，同步跑会把保存配置的请求卡住好几秒。
+    """
+    def _run() -> None:
+        try:
+            conn = conn_factory()
+            try:
+                refresh(conn)
+            finally:
+                conn.close()
+        except GitUnavailable:
+            pass
+        except Exception:  # noqa: BLE001 - 后台任务异常不传播
+            logger.exception("配置变更后的仓库刷新失败")
+
+    threading.Thread(target=_run, daemon=True, name="git-repo-refresh-on-config").start()
 
 
 # ---- watchdog 监听：代码有改动自动刷新（无需手动点「刷新」） ----
@@ -438,13 +536,11 @@ def _is_git_state_path(rel: str) -> bool:
 
 
 def _refresh_and_notify(conn_factory) -> None:
-    """watchdog 防抖到期后的回调：重新扫描 + 刷新，并广播 repo.changed。"""
+    """watchdog 防抖到期后的回调：重新扫描 + 刷新（refresh 内部会广播 repo.changed）。"""
     global _watch_timer
     with _watch_lock:
         _watch_timer = None
     try:
-        from app.ws.events import broker  # 局部导入避免启动期环
-
         conn = conn_factory()
         try:
             if not configured_roots(conn):
@@ -453,7 +549,6 @@ def _refresh_and_notify(conn_factory) -> None:
             _watch_logger.info("仓库变更自动刷新：%d 个仓库", result.get("total", 0))
         finally:
             conn.close()
-        broker.publish("repo.changed", {"refreshed": True})
     except GitUnavailable:
         pass
     except Exception:  # noqa: BLE001 - 监听线程异常不传播

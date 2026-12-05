@@ -135,6 +135,9 @@ async def lifespan(app: FastAPI):
         git_service.stop_watch()
         if git_service.start_watch(database.connect):
             logger.info("路径配置变更：代码仓库 watchdog 已重新挂载")
+        # 立刻后台刷一次仓库：根目录被取消 / 新增时，列表要马上跟着变，
+        # 否则得等 30 分钟轮询（refresh 里会顺手清掉已移出根目录的历史记录）
+        git_service.refresh_in_background(database.connect)
         # 注意：这里不自动排索引任务。路径变更后由前端在设置页保存成功后显式调
         # POST /api/kb/autofill —— 隐式后台任务会与用户随后的操作（单篇重建/白名单调整）
         # 并发写同一个库，SQLite 锁冲突会让同步索引莫名的少索引几篇。

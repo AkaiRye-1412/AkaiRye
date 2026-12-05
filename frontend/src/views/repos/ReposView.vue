@@ -10,6 +10,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { eventsSocket, reposApi, type GitRepo } from '@/api'
+import { ApiError } from '@/api/http'
 import { useUiStore } from '@/stores/ui'
 import Icon from '@/components/Icon.vue'
 
@@ -74,6 +75,41 @@ async function setDisplay(repo: GitRepo, display: GitRepo['display']) {
     await load()
   } catch (e) {
     ui.toast('error', `操作失败：${(e as Error).message}`)
+  }
+}
+
+/* ---------------- 移除（删除） ---------------- */
+
+// 待确认的仓库路径：点垃圾桶先进确认态，再点「移除」才真调接口——
+// 移除是不可逆的（没有复原入口），别让手滑一次就没了
+const pendingRemove = ref('')
+const removing = ref('')
+
+function askRemove(repo: GitRepo) {
+  pendingRemove.value = pendingRemove.value === repo.path ? '' : repo.path
+}
+
+async function removeRepo(repo: GitRepo) {
+  if (removing.value) return
+  removing.value = repo.path
+  try {
+    await reposApi.remove(repo.path)
+    pendingRemove.value = ''
+    await load()
+    ui.toast(
+      'success',
+      `已从列表移除：${repo.name}（磁盘文件未动，之后的扫描也不会再把它加回来）`,
+    )
+  } catch (e) {
+    // 老后端没有 DELETE /api/repos 路由时会回 405：别让用户以为按钮坏了
+    const stale = e instanceof ApiError && e.status === 405
+    ui.toast(
+      'error',
+      stale ? '后端还是旧版本：关掉窗口重开 start-kb.vbs 后再删' : `移除失败：${(e as Error).message}`,
+      7000,
+    )
+  } finally {
+    removing.value = ''
   }
 }
 
@@ -353,17 +389,41 @@ onBeforeUnmount(() => {
         </button>
 
         <div v-if="showHidden" class="rp-hidden-rows">
-          <div v-for="r in hiddenRepos" :key="r.path" class="rp-hidden-row">
-            <Icon name="folder" :size="13" class="rp-folder-ic" />
+          <div
+            v-for="r in hiddenRepos"
+            :key="r.path"
+            class="rp-hidden-row"
+            :class="{ 'asking': pendingRemove === r.path }"
+          >
+            <Icon :name="pendingRemove === r.path ? 'trash' : 'folder'" :size="13" class="rp-folder-ic" />
             <span class="rp-name">{{ r.name }}</span>
-            <code class="rp-hidden-path" :title="r.path">{{ r.path }}</code>
-            <button
-              class="rp-hide rp-restore"
-              title="恢复显示"
-              @click="setDisplay(r, 'normal')"
-            >
-              <Icon name="eye" :size="13" />
-            </button>
+            <template v-if="pendingRemove === r.path">
+              <span class="rp-remove-ask">从列表移除？磁盘文件不动，之后扫描也不会再加回来</span>
+              <button class="rp-mini" type="button" :disabled="!!removing" @click="pendingRemove = ''">
+                取消
+              </button>
+              <button
+                class="rp-mini danger"
+                type="button"
+                :disabled="!!removing"
+                @click="removeRepo(r)"
+              >
+                {{ removing === r.path ? '移除中…' : '移除' }}
+              </button>
+            </template>
+            <template v-else>
+              <code class="rp-hidden-path" :title="r.path">{{ r.path }}</code>
+              <button
+                class="rp-hide rp-restore"
+                title="恢复显示"
+                @click="setDisplay(r, 'normal')"
+              >
+                <Icon name="eye" :size="13" />
+              </button>
+              <button class="rp-hide rp-remove" title="从列表移除（不删磁盘文件）" @click="askRemove(r)">
+                <Icon name="trash" :size="13" />
+              </button>
+            </template>
           </div>
         </div>
       </section>
@@ -653,6 +713,35 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 .rp-hidden-row .rp-name { font-size: 12.5px; font-weight: 600; }
+/* 移除确认态：整行淡红底，一眼能看出「这一行正等着你决定」 */
+.rp-hidden-row.asking { background: var(--red-soft); }
+.rp-remove:hover { color: var(--red); background: var(--red-soft); border-color: var(--red-line); }
+/* 提示文字用正文色：深色下 --red 压在 16% 红底上只有 3:1 出头，小字读不清；
+   危险感由整行红底 + 红色按钮 + 红色垃圾桶图标承担 */
+.rp-hidden-row.asking .rp-folder-ic { color: var(--red); }
+.rp-remove-ask {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+.rp-mini {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--glass-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+.rp-mini:hover { color: var(--ink); background: var(--glass-4); border-color: var(--line-strong); }
+.rp-mini:disabled { opacity: 0.55; cursor: not-allowed; }
+.rp-mini.danger { background: var(--red); border-color: var(--red); color: #fff; }
+.rp-mini.danger:hover { background: var(--red); filter: brightness(0.94); color: #fff; }
 
 /* 隐藏列表里的「恢复显示」眼睛图标：与卡片上的隐藏按钮同款，仅颜色语义不同（恢复=绿色系） */
 .rp-restore {

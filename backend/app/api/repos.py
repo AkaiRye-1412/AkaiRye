@@ -3,6 +3,7 @@
 - GET    /api/repos                列表（置顶优先；hidden 默认不返回）
 - POST   /api/repos/refresh        扫描 + 刷新状态（发现仓库、读 git 只读状态）
 - PATCH  /api/repos/{path}         置顶/取消置顶/隐藏（display）
+- DELETE /api/repos?path=          从列表移除（display='removed'，软删；磁盘不动）
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -49,6 +50,24 @@ def patch_repo(
             status_code=422,
             detail={"code": "bad_request", "message": str(exc)},
         ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "resource_not_found", "message": "仓库不存在，请先刷新"},
+        ) from exc
+
+
+@router.delete("")
+def delete_repo(
+    path: str = Query(..., description="仓库绝对路径"),
+    conn: Connection = Depends(get_db),
+) -> dict:
+    """从仓库列表移除（软删除）：记录标记为 removed，列表任何模式都不再返回。
+
+    不删 git_repo 行、不碰磁盘——一删行，下次 30 分钟的自动刷新就把它当新仓库加回来了。
+    """
+    try:
+        return git_service.remove_repo(conn, path)
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=404,
