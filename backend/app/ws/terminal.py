@@ -36,13 +36,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def _pump_pty_output(ws: WebSocket, pty, tab_id: str) -> None:
-    """后台任务：从 PTY 输出队列取数据推送给 WS。
+async def _pump_pty_output(ws: WebSocket, tab_id: str, output_q: "asyncio.Queue[str | None]") -> None:
+    """后台任务：把订阅队列里的 PTY 输出推给 WS。
 
-    PTY 读线程常驻（随进程），此处只做「队列 → WS」的转发，非阻塞轮询可被 cancel 干净打断。
+    队列由 PTY 读线程经 `loop.call_soon_threadsafe` 投递，这里只 `await queue.get()`。
+    早期写法是 `pty.read_available(timeout=0.05)` 轮询 —— 那个调用是同步阻塞，跑在
+    事件循环里会卡住整个后端（每个连接每 70ms 卡 50ms，多标签叠加后所有接口慢 1~2s）。
     """
     while True:
-        data = pty.read_available(timeout=0.05)
+        data = await output_q.get()
         if data is None:
             # PTY 已退出
             try:
@@ -55,7 +57,6 @@ async def _pump_pty_output(ws: WebSocket, pty, tab_id: str) -> None:
                 await ws.send_text(json.dumps({"type": "output", "data": data}, ensure_ascii=False))
             except Exception:  # noqa: BLE001 - WS 已断开
                 break
-        await asyncio.sleep(0.02)
 
 
 @router.websocket("/ws/terminal/{tab_id}")
@@ -72,6 +73,7 @@ async def terminal_ws(ws: WebSocket, tab_id: str) -> None:
     # 附着（必要时启动）PTY —— 进程随标签常驻，断开不终止
     try:
         pty, is_new = terminal_service.manager.attach(tab_id)
+        logger.info("终端 WS 附着（tab=%s）：%s", tab_id, "新建 PTY" if is_new else "复用常驻 PTY")
     except Exception as e:  # noqa: BLE001 - pywinpty 未安装/平台不支持
         await ws.send_text(
             json.dumps({"type": "error", "data": f"无法启动本机 shell：{e}"}, ensure_ascii=False)
@@ -82,18 +84,21 @@ async def terminal_ws(ws: WebSocket, tab_id: str) -> None:
     # 首次附着回传 cwd（前端标签标题显示）
     await ws.send_text(json.dumps({"type": "cwd", "cwd": tab.cwd}, ensure_ascii=False))
 
-    if not is_new:
-        # 复用已有常驻 PTY（重连 / 页面刷新）：重放输出历史快照，还原 shell/TUI 已渲染界面。
-        # 之前只补发空回车，对普通 shell 能唤醒提示符，但对 claude/vim 等全屏 TUI 无效（界面不会重绘），
-        # 导致刷新后一片空白。现改为重放历史输出：前端 xterm 从空白按序执行历史里的全部 ANSI 序列
-        # （含 TUI 的备用屏幕/清屏/光标定位），即可精确重建当前屏幕状态。
-        # 用专用 replay 帧（而非 output），前端据此在重放期间屏蔽 onData 转发，
-        # 避免 xterm 对历史里终端查询序列（DA1 \x1b[c / DSR \x1b[6n）的自动响应被写回 shell 造成污染。
-        snapshot = pty.snapshot()
-        if snapshot:
-            await ws.send_text(json.dumps({"type": "replay", "data": snapshot}, ensure_ascii=False))
+    # 先订阅再重放：重放期间新产生的输出落在队列里，重放完按序推送，不会丢也不会乱。
+    # （历史记录与订阅之间没有重叠：读线程先 _record_history 再 _dispatch，同一线程顺序执行）
+    output_q = pty.subscribe()
 
-    reader_task = asyncio.create_task(_pump_pty_output(ws, pty, tab_id))
+    # 无论新建还是重连都重放历史快照：
+    # - 重连（复用常驻 PTY）：还原 shell/TUI 已渲染界面（刷新后不再是空白）；
+    # - 新建：shell 的 banner 与首个提示符在订阅之前就产生了（读线程随 PTY 启动，早于 WS），
+    #   只靠实时推送会丢掉这几行，表现为「进终端看不到欢迎信息」。
+    # 用专用 replay 帧（而非 output），前端据此在重放期间屏蔽 onData 转发，
+    # 避免 xterm 对历史里终端查询序列（DA1 \x1b[c / DSR \x1b[6n）的自动响应被写回 shell 造成污染。
+    snapshot = pty.snapshot()
+    if snapshot:
+        await ws.send_text(json.dumps({"type": "replay", "data": snapshot}, ensure_ascii=False))
+
+    reader_task = asyncio.create_task(_pump_pty_output(ws, tab_id, output_q))
 
     # 内置命令处理需要 db 连接（/cd 持久化 cwd）
     conn = database.connect()
@@ -152,5 +157,6 @@ async def terminal_ws(ws: WebSocket, tab_id: str) -> None:
     finally:
         conn.close()
         reader_task.cancel()
+        pty.unsubscribe(output_q)  # 摘掉订阅，读线程不再往这个已断开的 WS 投递
         # 关键：不 terminate PTY —— 进程随标签常驻（FR-TERM-04）
         logger.info("终端 WS 断开（tab=%s），PTY 保持运行", tab_id)

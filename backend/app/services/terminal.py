@@ -15,9 +15,9 @@ PTY 封装：pywinpty（ConPTY）。非 Windows 平台无法使用 ConPTY，spaw
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -52,8 +52,14 @@ class TerminalTab:
 class PtyHandle:
     """ConPTY 句柄封装：延迟导入 pywinpty，未安装时给出清晰错误。
 
-    输出采用「持久读线程 + 队列」：读线程随 PTY 常驻（直到终止），
-    与 WS 连接生命周期解耦——重连不会产生多个读线程，也不会因旧读线程阻塞 executor。
+    输出采用「持久读线程 + 订阅队列」：读线程随 PTY 常驻（直到终止），与 WS 连接
+    生命周期解耦——重连不会产生多个读线程。
+
+    注意（重要）：输出**不能**用「读线程 → queue.Queue，WS 侧定时 queue.get(timeout)」的
+    写法。那个 get 是同步阻塞，放在 asyncio 协程里会卡死整个事件循环：实测每个连接每
+    70ms 阻塞 50ms，开两个标签后所有 HTTP 请求都要多等 1~2s（进终端页转圈就是这个原因）。
+    现在改成读线程 `loop.call_soon_threadsafe` 直接投递到各 WS 自己的 asyncio.Queue，
+    消费端只 `await queue.get()`，零轮询、零阻塞；多窗口同时看一个标签也各拿全量。
     """
 
     def __init__(self, cwd: str, cols: int = 100, rows: int = 30):
@@ -78,47 +84,103 @@ class PtyHandle:
         self.pid = self._proc.pid
         # 写缓冲：PtyProcess 非线程安全，写用锁串行化
         self._write_lock = threading.Lock()
-        # 输出队列：读线程 → WS 消费（元素为 str，pywinpty 3.x read 已返回解码文本）
-        self._out_queue: "queue.Queue[str | None]" = queue.Queue(maxsize=4096)
+        # 输出订阅者：每个 WS 连接一个 asyncio.Queue。读线程不在事件循环里，只能通过
+        # loop.call_soon_threadsafe 切回去投递（_subs 只在事件循环线程读写）。
+        self._subs: list["asyncio.Queue[str | None]"] = []
+        self._loop: "asyncio.AbstractEventLoop | None" = None
         # 输出历史：环形字节缓冲，供重连时重放（页面刷新后还原 shell/TUI 已渲染界面）。
         # 上限 256 KiB，超限丢弃最旧内容（TUI 全屏界面约几十 KiB，普通 shell 更小）。
         self._history: list[str] = []
         self._history_size = 0
         self._history_cap = 256 * 1024
         self._history_lock = threading.Lock()
+        # conhost 启动时会发 DA1（\x1b[c）问终端能力，**必须有人回答**，否则它空等 3 秒
+        # 才吐 shell banner（实测：不回答 3.022s / 回答 0.029s）。前端为了不污染 cmd 输入，
+        # 把 xterm 的 DA1 回复过滤掉了（见 TerminalView onData），所以改由这里代答一次。
+        self._da1_answered = False
         self._reader = threading.Thread(target=self._read_loop, name=f"pty-reader-{self.pid}", daemon=True)
         self._reader.start()
 
     def _read_loop(self) -> None:
-        """读线程：阻塞读 PTY，数据入队；EOF/异常时结束（并向队列发退出信号）。"""
+        """读线程：阻塞读 PTY，数据实时分发给订阅者；EOF/异常时结束（并分发退出信号）。"""
         try:
             while True:
                 data = self._proc.read(8192)
                 if data:
-                    try:
-                        self._out_queue.put_nowait(data)
-                    except queue.Full:
-                        # 队列满：丢弃最旧块，保证新输出优先（本地回环，极端情况罕见）
-                        try:
-                            self._out_queue.get_nowait()
-                            self._out_queue.put_nowait(data)
-                        except queue.Empty:
-                            pass
+                    self._answer_startup_queries(data)
                     self._record_history(data)
+                    self._dispatch(data)
         except EOFError:
             pass  # 进程退出
         except Exception:  # noqa: BLE001 - 句柄失效等
             pass
         finally:
             # 结束信号：None 标记退出（WS 消费到 None 即向客户端发 exit 帧）
+            self._dispatch(None)
+
+    def subscribe(self) -> "asyncio.Queue[str | None]":
+        """注册一个输出订阅者（必须在事件循环线程调用），返回 asyncio.Queue。
+
+        没有订阅者时的输出只进历史缓冲，重连靠 replay 快照还原，不会积压在内存里。
+        """
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        q: "asyncio.Queue[str | None]" = asyncio.Queue(maxsize=1024)
+        self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q: "asyncio.Queue[str | None]") -> None:
+        try:
+            self._subs.remove(q)
+        except ValueError:
+            pass
+
+    def _dispatch(self, data: str | None) -> None:
+        """读线程调用：切回事件循环再分发（asyncio.Queue 不是线程安全的）。"""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return  # 还没有 WS 订阅：只留历史，重连时用 replay 还原
+        try:
+            loop.call_soon_threadsafe(self._fanout, data)
+        except RuntimeError:
+            pass  # 事件循环已关闭（进程退出）
+
+    def _fanout(self, data: str | None) -> None:
+        """事件循环线程：把一块输出投给所有订阅者（仅供 _dispatch 回调）。"""
+        for q in list(self._subs):
+            if q.full():
+                # 慢消费者（页面卡住/网络堵）：丢最旧块，保证看到的是最新输出
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
             try:
-                self._out_queue.put_nowait(None)
-            except queue.Full:
+                q.put_nowait(data)
+            except asyncio.QueueFull:
                 pass
 
     def write(self, data: str) -> None:
         with self._write_lock:
             self._proc.write(data)
+
+    def _answer_startup_queries(self, data: str) -> None:
+        """替终端回答 conhost 启动时的 DA1（``ESC[c``）查询，只答一次。
+
+        为什么在服务端答：conhost 发出 DA1 后要等终端回 ``ESC[?1;2c`` 才继续启动 shell，
+        等满 3 秒才放弃。前端把 xterm 的自动回复过滤掉了（防止它被 cmd 当输入回显），
+        于是每次打开终端都要白等 3 秒——表现就是「banner 出得很慢」。
+
+        只处理第一块输出里的第一处 DA1：那是 conhost 的启动查询；之后的 DA1 属于
+        TUI 程序（如 vim 探测真彩色），该由真正的终端（xterm）来答，不能抢。
+        """
+        if self._da1_answered or "\x1b[c" not in data:
+            return
+        self._da1_answered = True
+        try:
+            # VT100 + 高级视频选项：与 xterm 的默认应答一致
+            self.write("\x1b[?1;2c")
+        except Exception:  # noqa: BLE001 - 进程已退出，答不答无所谓
+            pass
 
     def _record_history(self, data: str) -> None:
         """把读线程的输出追加进历史环形缓冲（按字节数计量）。"""
@@ -133,17 +195,6 @@ class PtyHandle:
         """返回输出历史快照（str），供 WS 重连时重放还原已渲染界面。"""
         with self._history_lock:
             return "".join(self._history)
-
-    def read_available(self, timeout: float = 0.05) -> str | None:
-        """非阻塞取一块输出（str）；None 表示 PTY 已退出，b"" 已不存在——空串表示暂无数据。
-
-        约定：返回 None = 退出；返回 "" = 暂无新数据；返回非空 str = 有新输出。
-        """
-        try:
-            item = self._out_queue.get(timeout=timeout)
-        except queue.Empty:
-            return ""
-        return item
 
     def isalive(self) -> bool:
         try:

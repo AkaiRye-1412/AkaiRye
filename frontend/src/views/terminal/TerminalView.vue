@@ -9,7 +9,7 @@
  * - 关闭标签直接关闭、不再二次确认：DELETE 带 force，后端直接终止该标签的 PTY。
  */
 import { computed, onBeforeUnmount, onMounted, ref, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -19,6 +19,7 @@ import Icon from '@/components/Icon.vue'
 
 const ui = useUiStore()
 const route = useRoute()
+const router = useRouter()
 
 interface TabRuntime {
   tab: TerminalTab
@@ -45,14 +46,70 @@ const active = computed(() => tabs.value.find((t) => t.tab.tab_id === activeId.v
 
 // ---------- 初始化 ----------
 
+/**
+ * 目录比较键：Windows 路径大小写不敏感、正/反斜杠等价，路由 query 里还可能带尾部斜杠，
+ * 统一归一后再比。只有归一后完全相等才算「同一个项目」——父目录和子目录各算一个，
+ * 用户想在子目录里单独开标签是合理需求。
+ */
+function cwdKey(p?: string | null): string {
+  if (!p) return ''
+  return p.trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/** 已打开的同目录标签（未关闭）；没有返回 null。 */
+function findTabByCwd(cwd?: string | null): TabRuntime | null {
+  const key = cwdKey(cwd)
+  if (!key) return null
+  return tabs.value.find((t) => !t.closed && cwdKey(t.tab.cwd) === key) ?? null
+}
+
+/**
+ * 同一目录只留一个标签：按 cwdKey 去重，保留列表中第一个（= 最早创建），其余只记 id。
+ * 在「建视图之前」去重，标签栏从第一帧就只有一条，不会先渲染再删、闪一下。
+ */
+function dedupeByCwd(list: TerminalTab[]): { unique: TerminalTab[]; dropped: string[] } {
+  const seen = new Set<string>()
+  const unique: TerminalTab[] = []
+  const dropped: string[] = []
+  for (const tab of list) {
+    const key = cwdKey(tab.cwd)
+    if (!key) {
+      unique.push(tab)
+      continue
+    }
+    if (seen.has(key)) {
+      dropped.push(tab.tab_id)
+      continue
+    }
+    seen.add(key)
+    unique.push(tab)
+  }
+  return { unique, dropped }
+}
+
 async function loadTabs() {
   try {
     const list = await terminalApi.list()
-    tabs.value = list.map((tab) => buildRuntime(tab))
-    // 从「代码仓库」等入口带 ?cwd= 跳转过来：在该目录新建一个标签（FR-TERM-06）
+    const { unique, dropped } = dedupeByCwd(list)
+    tabs.value = unique.map((tab) => buildRuntime(tab))
+    // 历史遗留的重复标签：后端 PTY 一并终止（force），否则占着进程没人用
+    for (const id of dropped) {
+      void terminalApi.close(id, true).catch(() => {
+        /* 关不掉也不影响使用，下次进入再清 */
+      })
+    }
+    // 从「主页项目卡片 / 代码仓库」带 ?cwd= 跳转过来（FR-TERM-06）。
+    // 同一目录已有标签就切过去，没有再新建（newTab 内部判重）。
     const wantedCwd = typeof route.query.cwd === 'string' ? route.query.cwd.trim() : ''
+    // 刷新回来靠 ?tab= 定位上次激活的标签，否则每次刷新都掉回第一个
+    const wantedTab = typeof route.query.tab === 'string' ? route.query.tab.trim() : ''
     if (wantedCwd) {
-      await newTab(wantedCwd, true)
+      const keep = await newTab(wantedCwd, true)
+      if (keep) activeId.value = keep.tab.tab_id
+      // ?cwd= 用完即清：留着的话页面每次重新 mount（刷新、来回切页）都会再建一个标签
+      void router.replace({ path: '/terminal', query: keep ? { tab: keep.tab.tab_id } : {} })
+    } else if (wantedTab) {
+      if (tabs.value.some((t) => t.tab.tab_id === wantedTab)) activeId.value = wantedTab
     } else if (!tabs.value.length) {
       // 首次进入无标签时，自动新建一个默认标签（默认 cwd 为用户主目录）
       await newTab(undefined, true)
@@ -312,15 +369,62 @@ function teardownWs(rt: TabRuntime) {
 
 // ---------- 标签操作 ----------
 
-async function newTab(cwd?: string, silent = false) {
+/**
+ * 正在创建中的标签（key → 创建任务）。后端 create 要 spawn 一个 PTY，通常 1s 左右；
+ * 这期间连点「+」或连点同一项目，会发出两个 create，等它们各自回来时对方还不在
+ * tabs 里，判重就漏了 —— 两个都建成就是重复标签。所以同一目录的第二次请求等第一次。
+ */
+const pendingCreates = new Map<string, Promise<TabRuntime | null>>()
+
+/** 真正走后端新建的流程（含按后端归一后的 cwd 再判一次重复）。 */
+async function createTab(cwd: string | undefined, silent: boolean): Promise<TabRuntime | null> {
   try {
     const tab = await terminalApi.create({ cwd })
+    // 判重用的是后端归一后的 cwd：传相对路径/带尾斜杠时前端比不到；
+    // cwd 为空时后端会落默认目录（HOME），同样不该和已有标签并存。
+    const dup = findTabByCwd(tab.cwd)
+    if (dup) {
+      try {
+        await terminalApi.close(tab.tab_id, true)
+      } catch {
+        /* 关不掉也不用管，下次进入 loadTabs 会对账 */
+      }
+      await activate(dup)
+      if (!silent) ui.toast('info', '该目录已有终端标签，已切换过去')
+      return dup
+    }
     const rt = buildRuntime(tab)
     tabs.value.push(rt)
     await activate(rt)
     if (!silent) ui.toast('success', '已新建终端标签')
+    return rt
   } catch (e) {
     ui.toast('error', `新建标签失败：${(e as Error).message}`)
+    return null
+  }
+}
+
+async function newTab(cwd?: string, silent = false): Promise<TabRuntime | null> {
+  // 同一目录只留一个标签：从入口重复点同一个项目直接切过去，不再叠标签
+  const exist = findTabByCwd(cwd)
+  if (exist) {
+    await activate(exist)
+    return exist
+  }
+  // 空 cwd 落默认目录（HOME），也归到同一个 key，避免连点 + 时叠两个
+  const key = cwd ? cwdKey(cwd) : '__default__'
+  const inflight = pendingCreates.get(key)
+  if (inflight) {
+    const rt = await inflight
+    if (rt) await activate(rt)
+    return rt
+  }
+  const task = createTab(cwd, silent)
+  pendingCreates.set(key, task)
+  try {
+    return await task
+  } finally {
+    pendingCreates.delete(key)
   }
 }
 
