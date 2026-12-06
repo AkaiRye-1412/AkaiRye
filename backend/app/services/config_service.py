@@ -72,6 +72,15 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         # 行业黑话——术语表永远收不全，而手册目录是现成的功能清单。
         "catalog_expand": True,   # 是否启用目录映射召回（多一路，多 2~4s）
         "catalog_llm": True,      # 是否让 LLM 选章节（关掉只保留术语表，覆盖率会大跌）
+        # 按节回填（2026-12-06）：「ACS 回零」这类专题问题、命中的块又被切碎时，
+        # 沿 seq 把同一节的后续块一起给模型（否则只剩一张表，答不出参数/示例）。
+        "section_expand": True,   # 专题问题是否按节回填（见 rag_service._section_expand）
+        "page_backfill": True,    # 是否做页级回填（见 page_index / rag_service._page_backfill）
+        "example_backfill": True, # 资料里没有示例时，补捞同手册含 Example 的那页（见 _example_rows）
+        # 目录路（2026-12-07）：问题 → 手册章节 → 页码范围 → 整页（L3→L4）。
+        # 与 catalog 的分工：catalog 让 LLM 猜章节（治「飞拍」这类术语体系不同的黑话），
+        # 这条路按标题字面匹配、不走 LLM，页码是精确的（拿到就直读该页）。
+        "toc_route": True,        # 是否启用目录索引召回（见 toc_index / rag_service._toc_rows）
     },
     "dashboard": {"follow_up_days": 7, "default_range": "month"},
     # 外观（设置页「背景图片」）：图片目录 + 当前文件名；文件名为空 = 前端内置的 /bg.jpg。
@@ -286,6 +295,13 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     out["expand_llm_fallback"] = _flag(raw.get("expand_llm_fallback"), True)
     out["catalog_expand"] = _flag(raw.get("catalog_expand"), True)
     out["catalog_llm"] = _flag(raw.get("catalog_llm"), True)
+    # 按节回填（2026-12-06）：默认开，只在专题问题上生效（见 rag_service._is_topical）
+    out["section_expand"] = _flag(raw.get("section_expand"), True)
+    out["page_backfill"] = _flag(raw.get("page_backfill"), True)
+    # 示例补齐（2026-12-07）：默认开。只在「本次资料一个 Example 都没有」时触发一次 SQL。
+    out["example_backfill"] = _flag(raw.get("example_backfill"), True)
+    # 目录路（2026-12-07）：默认开。不走 LLM、只读目录表，成本接近 0。
+    out["toc_route"] = _flag(raw.get("toc_route"), True)
     return out
 
 

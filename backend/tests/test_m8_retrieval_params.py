@@ -78,6 +78,14 @@ def test_defaults_returned_when_not_configured(client):
         # 目录映射（2026-12-02）：默认开启，专治术语表收不全的行业黑话
         "catalog_expand": True,
         "catalog_llm": True,
+        # 按节回填（2026-12-06）：专题问题命中被切碎的块时，沿 seq 补齐同一节
+        "section_expand": True,
+        # 页级回填（2026-12-07）：术语定位到整页后补进资料（page_index 的 L1+L4）
+        "page_backfill": True,
+        # 示例补齐（2026-12-07）：资料里没有 Example 时补捞同手册示例页
+        "example_backfill": True,
+        # 目录路（2026-12-07）：问题 → 章节 → 页码范围 → 整页（toc_index 的 L3+L4）
+        "toc_route": True,
     }
 
 

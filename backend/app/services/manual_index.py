@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.services import config_service, indexer, pdf_parse, textutil
+from app.services import config_service, indexer, page_index, pdf_parse, textutil, toc_index
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -160,8 +160,17 @@ def index_manual(conn, manual_id: int) -> dict:
                progress=5, started_at=_now(), finished_at=None, error="")
 
     params = config_service.retrieval_params(conn)
+
+    def on_parse(done: int, total: int) -> None:
+        # 解析阶段占总进度的 5%~20%；OCR 兜底时一本 100 页的讲义要几分钟，
+        # 没进度的话前端会以为卡死
+        pct = 5 + int(done / max(total, 1) * 15)
+        _set_manual(conn, manual_id, progress=pct)
+        _set_state(progress=pct)
+
     parsed = pdf_parse.parse_pdf(
-        path, chunk_chars=params["pdf_chunk_size"], chunk_overlap=params["chunk_overlap"]
+        path, chunk_chars=params["pdf_chunk_size"], chunk_overlap=params["chunk_overlap"],
+        progress=on_parse,
     )
     _set_manual(conn, manual_id, progress=20)
     _set_state(force=True, stage="chunking", progress=20)
@@ -242,6 +251,8 @@ def index_manual(conn, manual_id: int) -> dict:
         if vectors is None
         else f"已入库 {len(pieces)} 块"
     )
+    if parsed.ocr:
+        reason += "；文本层来自 OCR"
     if parsed.index_pages:
         reason += f"；跳过目录/索引页 {parsed.index_pages} 页"
     broker.publish("manual.updated", {
@@ -250,6 +261,24 @@ def index_manual(conn, manual_id: int) -> dict:
     })
     logger.info("手册入库完成：%s（%d 块，替换旧块 %d，引擎 %s）",
                 row["name"], len(pieces), removed, parsed.engine)
+    # 页级索引跟着这本手册一起刷新（派生数据，只读 chunk，几十毫秒）：
+    # 不刷新的话新入库的手册进不了「术语→页码」定位，整页回填也拿不到它。
+    try:
+        page_index.rebuild(conn, [manual_id])
+    except Exception as e:      # 页索引失败不能拖垮入库本身
+        logger.warning("页级索引刷新失败（manual %s）：%s", manual_id, e)
+    # 目录索引同理（2026-12-07）：读一次 PDF 书签 + 已有标题路径，20ms 级。
+    # 不刷新的话新手册在目录路里查不到，只能靠 FTS/向量碎块作答。
+    try:
+        toc_index.rebuild(conn, [manual_id])
+    except Exception as e:      # 目录索引失败同样不能拖垮入库
+        logger.warning("目录索引刷新失败（manual %s）：%s", manual_id, e)
+    # 入库后顺手重写一份可读索引（data/pdf_index.md）。检索不读它，纯粹给人翻；
+    # 放在这里是为了「加了新 PDF，索引不会漏」——全库重渲染 ~0.2s，随入库一起做。
+    try:
+        toc_index.write_md(conn)
+    except Exception as e:      # 写文件失败更不该拖垮入库
+        logger.warning("目录索引文件刷新失败：%s", e)
     return {
         "manual_id": manual_id,
         "status": "ready",
@@ -258,6 +287,7 @@ def index_manual(conn, manual_id: int) -> dict:
         "title_paths": len(parsed.toc),
         "scanned": parsed.scanned,
         "engine": parsed.engine,
+        "ocr": parsed.ocr,
         "index_pages": parsed.index_pages,
         "reason": reason,
     }

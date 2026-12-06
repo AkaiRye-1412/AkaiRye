@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.services import ocr
+
 logger = logging.getLogger(__name__)
 
 # 切块参数：手册正文信息密度高，块比笔记略小，命中后引用更精准
@@ -46,6 +48,12 @@ INDEX_HEAD_RE = re.compile(
 )
 # 目录条目行：「3.8.46 RSNAP」「4.2 ECGETSN」等编号开头的短行
 TOC_ENTRY_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,3}\s*[A-Za-z\u4e00-\u9fff]")
+# 目录条目的宽松版（只用于目录页计数，不用于切块）：
+# OCR/排版稿常见「1.硬件连接」这种编号与名字粘连、以及「一、建立网络连接」中文序号
+TOC_LOOSE_RE = re.compile(
+    r"^(?:\d{1,2}(?:\.\d{1,2}){0,3}[.．、]?\s*[A-Za-z\u4e00-\u9fff]"
+    r"|[一二三四五六七八九十]{1,3}\s*[、.．]\s*\S)"
+)
 # 纯页码行：「383」「- 21 -」
 PAGE_NO_RE = re.compile(r"^[-—\s]*\d{1,4}[-—\s]*$")
 # 标题行内编号与名字粘连：「3.8.46RSNAP」→「3.8.46 RSNAP」
@@ -84,6 +92,8 @@ class ParsedPdf:
     scanned_pages: list[int] = field(default_factory=list)
     # 被判定为目录/索引页而整页跳过的页数（不入库，仅用于入库结果说明）
     index_pages: int = 0
+    # 文本层是否来自 OCR（扫描件/整本转图 PDF 的兜底，见 services/ocr.py）
+    ocr: bool = False
 
 
 @dataclass
@@ -153,6 +163,44 @@ def _extract_lines(doc) -> tuple[list[_Line], list[int]]:
             for i, ln in enumerate(page_lines):
                 ln.pos, ln.page_lines = i, total
         lines.extend(page_lines)
+    return lines, empty_pages
+
+
+def _extract_lines_ocr(doc, *, dpi: int = ocr.OCR_DPI,
+                       progress=None) -> tuple[list[_Line], list[int]]:
+    """OCR 兜底抽行：逐页渲染 → 识别 → 组装成与 `_extract_lines` 同构的 `_Line`。
+
+    与文本层抽取的差别只有「没有字号/加粗信息」（size=0、bold=False），于是
+    `_heading_level` 会自然只走「章节关键词 / 编号」两路判定——对讲义类文档
+    （`2.3 检查 SPiiPlus User Mode Driver` 这种编号标题）反而是对的，不会像字号
+    启发式那样把大字号的封面/图表标题也当成章节。
+    """
+    lines: list[_Line] = []
+    empty_pages: list[int] = []
+    total_pages = doc.page_count
+    if not ocr.available():
+        logger.warning("OCR 兜底不可用，%d 页将按「无文本层」处理", total_pages)
+        return lines, list(range(1, total_pages + 1))
+
+    for pno in range(total_pages):
+        texts = ocr.ocr_page(doc[pno], dpi=dpi)
+        page_lines = [_Line(page=pno + 1, text=_clean(t), size=0.0, bold=False)
+                      for t in texts if _clean(t)]
+        if not page_lines:
+            empty_pages.append(pno + 1)
+            continue
+        total = len(page_lines)
+        for i, ln in enumerate(page_lines):
+            ln.pos, ln.page_lines = i, total
+        lines.extend(page_lines)
+        done = pno + 1
+        if progress is not None:
+            try:
+                progress(done, total_pages)
+            except Exception:  # noqa: BLE001 —— 进度回调不应影响解析
+                pass
+        if done % 10 == 0 or done == total_pages:
+            logger.info("OCR 进度 %d/%d 页（累计 %d 行）", done, total_pages, len(lines))
     return lines, empty_pages
 
 
@@ -232,13 +280,19 @@ def _is_index_page(page_lines: list[_Line]) -> bool:
     这类页面入库只会贡献噪声——一条命令在目录里出现的块内容就是
     「3.8.46 RSNAP」六个字，却会被关键词检索稳定命中，把真正有正文的词条挤下去。
     双条件（比例 + 平均行长）避免误杀参数表：参数表行更长，比例也达不到。
+
+    2026-12-06：OCR 出来的目录是逐行独立框，编号与名字常粘在一起（`1.硬件连接`）
+    或是中文序号（`一、建立网络连接`），只有严格版 TOC_ENTRY_RE 时整页命中率会
+    掉到 0.6 以下而漏判（【1-1】第 4 页漏网，产出 8 个 12~32 字的纯标题块）。
+    这里放宽计数口径，但仍靠「平均行长 ≤50 + 命中率 ≥0.6」兜底防止误杀正文。
     """
     n = len(page_lines)
     if n < 6:
         return False
     if sum(len(ln.text) for ln in page_lines) / n > 50:
         return False
-    hits = sum(1 for ln in page_lines if TOC_ENTRY_RE.match(ln.text) or PAGE_NO_RE.match(ln.text))
+    hits = sum(1 for ln in page_lines
+               if TOC_ENTRY_RE.match(ln.text) or TOC_LOOSE_RE.match(ln.text) or PAGE_NO_RE.match(ln.text))
     return hits / n >= 0.6
 
 
@@ -318,13 +372,17 @@ def _split_lines(lines: list[tuple[int, str]], max_chars: int = CHUNK_MAX_CHARS,
 
 
 def parse_pdf(path: str | Path, *, max_pages: int = 4000,
-              chunk_chars: int = CHUNK_MAX_CHARS, chunk_overlap: int = 0) -> ParsedPdf:
+              chunk_chars: int = CHUNK_MAX_CHARS, chunk_overlap: int = 0,
+              ocr_fallback: bool = True, progress=None) -> ParsedPdf:
     """解析 PDF → 章节感知的切块列表。
 
     chunk_chars / chunk_overlap 由设置页「检索与切分参数」下发；改这两个值后
     已入库的手册需要重新解析入库才会按新参数切块。
+    ocr_fallback=True 时，抽不到文本层（扫描件/整本转图）会走 OCR 再试一次，
+    仍失败才抛 PdfNoTextError。
     异常：文件不存在抛 FileNotFoundError；加密/损坏抛 ValueError；
-    无文本层（扫描件）抛 PdfNoTextError——由调用方把 manual 置 failed 并给出可读原因。
+    无文本层（扫描件且 OCR 失败）抛 PdfNoTextError——由调用方把 manual 置 failed
+    并给出可读原因。
     """
     p = Path(path)
     if not p.is_file():
@@ -349,11 +407,33 @@ def parse_pdf(path: str | Path, *, max_pages: int = 4000,
         scanned = avg_chars < SCANNED_CHARS_PER_PAGE
         # 扫描件判据用「每页平均字符」而不是总量：几页的短文档也可能真的只有几十字，
         # 但整本平均下来几乎没有文本，才是缺文本层（图片版）。
-        if scanned or total_chars < 40:
+        used_ocr = False
+        if (scanned or total_chars < 40) and ocr_fallback:
+            # 整本转图 PDF：位图质量往往很干净，OCR 能救回正文（见 services/ocr.py）
+            alt_lines, alt_empty = _extract_lines_ocr(doc, progress=progress)
+            alt_chars = sum(len(ln.text) for ln in alt_lines)
+            if alt_chars > total_chars:
+                lines, empty_pages = alt_lines, alt_empty
+                total_chars = alt_chars
+                avg_chars = total_chars / pages
+                scanned = avg_chars < SCANNED_CHARS_PER_PAGE
+                used_ocr = True
+                logger.info("OCR 兜底生效：%d 页 / %d 字符（平均 %.0f 字符/页）",
+                            pages, total_chars, avg_chars)
+        if used_ocr:
+            if total_chars < 40:
+                raise PdfNoTextError(
+                    f"PDF 没有可抽取的文本层，OCR 也未能识别出文字（{pages} 页仅 "
+                    f"{total_chars} 字符）；请确认文件是否为空或图片分辨率过低"
+                )
+        elif scanned or total_chars < 40:
+            hint = ""
+            if ocr_fallback:
+                hint = ("；OCR 兜底也未能识别出文字" if ocr.available()
+                        else "；OCR 兜底不可用（未安装 rapidocr-onnxruntime）")
             raise PdfNoTextError(
                 f"PDF 没有可抽取的文本层（{pages} 页仅 {total_chars} 字符，"
-                f"平均 {avg_chars:.0f} 字符/页），可能是扫描件/图片版；"
-                "当前版本先支持文本型 PDF"
+                f"平均 {avg_chars:.0f} 字符/页），可能是扫描件/图片版{hint}"
             )
 
         meta_title = _clean(str((doc.metadata or {}).get("title") or ""))
@@ -424,6 +504,11 @@ def parse_pdf(path: str | Path, *, max_pages: int = 4000,
             heading = sec.get("heading") or ""
             # 每节第一行就是该节标题（构建 section 时写入），保留在正文里让块自解释
             for i, (page, part_lines) in enumerate(_split_lines(sec["lines"], chunk_chars, chunk_overlap)):
+                # 只有标题、没有正文的节不产出块：这类节几乎都来自目录行或孤立的
+                # 编号行（`3.1/0 验证，`），入库后靠短文本+编号被检索稳定命中，
+                # 却回答不了任何问题（【2-6】讲义里「ACSPL+ Code」单独成块即此例）。
+                if all(t.strip() == heading.strip() for t in part_lines if t.strip()):
+                    continue
                 content = "\n".join(part_lines).strip()
                 if len(content) < CHUNK_MIN_CHARS:
                     continue
@@ -439,12 +524,13 @@ def parse_pdf(path: str | Path, *, max_pages: int = 4000,
             title=meta_title or p.stem,
             pages=doc.page_count,
             chars=total_chars,
-            engine="pymupdf",
+            engine="rapidocr" if used_ocr else "pymupdf",
             scanned=scanned,
             chunks=chunks,
             toc=toc,
             scanned_pages=empty_pages[:50],
             index_pages=index_pages,
+            ocr=used_ocr,
         )
     finally:
         doc.close()

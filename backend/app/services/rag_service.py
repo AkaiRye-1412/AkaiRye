@@ -23,8 +23,8 @@ import time
 from datetime import datetime, timezone
 
 from app.services import (
-    branding, catalog, config_service, indexer, query_expand, reranker, search_service, textutil,
-    topic_carry,
+    branding, catalog, config_service, indexer, page_index, query_expand, reranker,
+    search_service, textutil, toc_index, topic_carry,
 )
 from app.ws.events import broker
 
@@ -49,6 +49,13 @@ CATALOG_PRIORITY = 4
 # 0.153 / 0.373）。低于这条线按未命中处理，交给联网兜底——比让模型照着不相干的段落硬凑要诚实。
 # 阈值留了 0.13 的余量：判错的代价只是多花一次搜索（约 3 分），而判漏会答错设备。
 WEAK_HIT_RERANK = 0.5
+# 专题型问题（短问句 + 单一实体 + 命中集中）的阈值另算（2026-12-06 实测标定）：
+# 这类问题问的是「怎么用/怎么调」，答案分散在讲义和表格里，精排分天然比词条型低——
+# 「ACS 回零」0.421、「ACS 限位开关怎么接」0.372、「ACS 电子换相怎么调」0.278 都是
+# 真命中却低于 0.5，套用词条阈值会白联网，把网页综述混进手册答案（用户实测反馈）。
+# 而真缺内容时分数会掉到另一档：「ACS 编码器电池怎么更换」0.004、「直线电机温升」0.101。
+# 取 0.22 落在两档之间；样本只有 7 条，后续有评估集再调。
+TOPICAL_WEAK_RERANK = 0.22
 DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
 
 # 跨产品覆盖（多手册问答）：同一功能在不同产品手册里名称/写法不同（ACSPL 的 JOG、
@@ -60,6 +67,39 @@ DOC_REL_FLOOR = 0.45  # 保底门槛：该手册最佳块的分数 ≥ 全局最
 # 有像样命中时，最佳文档内部的门槛降到 rel_floor × 0.5（0.225），其它文档不变。
 _SAME_DOC_MIN = 0.3
 _SAME_DOC_RELAX = 0.5
+
+# 专题型问题（2026-12-06）：问「ACS 回零」这类「短问句 + 单一对象」时，用户要的是把一件事
+# 讲透，而不是多品牌对照。默认名额（keep）和单文档配额（DOC_CAP=3）是按「一句话问答」调的：
+# 候选本来全来自同一本手册，配额 3 会把同节的块互相挤掉（实测「ACS 回零」只进 5 块 2428 字，
+# 其中真正的 ACS 内容只有一张 Table 4-2），模型没有料只能写两三段。
+# 这里对专题问题放宽名额/配额，并允许按节回填（见 _section_expand）。
+TOPICAL_KEEP = 10          # 专题问题的精排名额（默认 rerank_keep 由设置页决定）
+TOPICAL_DOC_CAP = 10       # 专题问题不受「单本手册最多 DOC_CAP 条」限制
+TOPICAL_MAX_LEN = 18       # 「短问句」上限（去掉品牌词与标点后的字数）
+TOPICAL_MAX_EXTRA = 6      # 按节回填最多补几块
+TOPICAL_MAX_CHARS = 2600   # 按节回填的字数上限（块数优先，字数兜底）
+
+# 页级回填（2026-12-07）：对应 vault 四层检索链的 L1（术语→页码）+ L4（整页读取）。
+# 块是 900 字切出来的，参数表/代码段被切碎后既赢不了精排也拼不回完整结论
+# （实测【2-6】回零讲义 24 页切成 51 块，"ACSPL+ Code" 单独成块），
+# 而页级索引能直接定位「哪本手册第几页讲这个」，再把整页交给模型。
+PAGE_BACKFILL_MAX = 5          # 最多补几整页
+PAGE_BACKFILL_PER_MANUAL = 3   # 同一本手册最多补几页（防止单一文档占满；取 3 是为了
+                               # 让「讲义 2 页 + 手册方法表 2 页」这类组合都进得来）
+PAGE_BACKFILL_CHARS = 6000     # 补页总字数上限
+PAGE_BACKFILL_PAGE_CHARS = 0   # 单页截断长度：0 = 整页（示例代码常排在一节末尾，
+                               # 2000 字切法正好把它切掉——实测 ACS `HOME 0,34` 就在 p75 末尾）
+PAGE_BACKFILL_MIN_SCORE = 0.9  # 页定位分下限：0.9 ≈ 命中一个标题词
+
+# 目录路（2026-12-07，L3→L4）：问题 → 章节（manual_toc）→ 页码范围 → 整页（manual_page）。
+# 与 catalog 的分工：catalog 让 LLM 猜章节（治术语体系不同的黑话，2~4s、可能猜错）；
+# 这条路按标题字面匹配 + 术语表扩展，不走 LLM、页码精确，成本约 5ms。
+TOC_WEIGHT = 1.2               # RRF 权重与目录映射同档：仍是「定位」而非「答案」
+TOC_MAX_SECTIONS = 6           # 最多采纳几节（回零这类问题要凑齐「方法表 + 指令本体 + 变量族 + 讲义」）
+TOC_PAGES_PER_SECTION = 2      # 每节保底页数（实际页数按页密度在 _toc_rows 里自适应，2~6）
+TOC_MAX_CHARS = 16000          # 目录路总字数上限（整页**不截断**，示例代码多在一节末尾）
+TOC_WHOLE_CHARS = 5200         # 薄讲义整本给的封顶（【2-6】整本 4122 字，一本就够回答「八种方式」）
+
 CONCEPT_TAIL = r"\s*(?:command|commands|method|methods|function|functions|variable|variables|指令|命令|变量|函数)"
 
 # 同会话并发防护（04 文档 3.10）：单进程单用户，set 足够
@@ -400,6 +440,15 @@ _TERM_TITLE_BOUNDARY = r"(?<![A-Za-z0-9_]){}(?:_[A-Za-z0-9]+)?(?![A-Za-z0-9_])"
 _DOT_LEADER_RE = re.compile(r"[._]{4,}\s*\d{1,3}\s*$")
 
 
+def _plain_title(s: str) -> str:
+    """标题/正文归一：去掉 PDF 解析残留的换行标记 `>`、点线符号与多余空白。
+
+    ACS 手册的目录条目常被解析成 `1 - Master >`（行尾的 `>` 是表格换行标记），
+    而 title_path 是 `1 - Master`——差这一个符号就躲过了 is_toc_only 的「纯标题块」判定。
+    """
+    return " ".join(re.sub(r"[>\u00b7\u2022\s]+", " ", s or "").split()).lower()
+
+
 def is_toc_only(chunk: dict) -> bool:
     """判断是否是「目录块」：只有条目名/点引导行，没有任何正文。
 
@@ -423,7 +472,7 @@ def is_toc_only(chunk: dict) -> bool:
     # 上面那条 _TOC_ONLY_RE 只认「编号 + 单个标识符」，带空格的章节标题从它眼皮下溜走了。
     last = (chunk.get("title_path") or "").split("/")[-1].strip()
     if last and len(text) <= 120:
-        if " ".join(text.split()).lower() == " ".join(last.split()).lower():
+        if _plain_title(text) == _plain_title(last):
             return True
     if len(lines) < 3:
         return False
@@ -535,6 +584,41 @@ def _is_topicless(question: str) -> bool:
     rest = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", rest)
     rest = "".join(rest.split())
     return len(rest) <= 1
+
+
+def _is_topical(question: str, chunks: list[dict] | None = None) -> bool:
+    """是否「专题型问题」：短问句 + 单一对象，用户想把一件事讲透（而不是对比）。
+
+    判据（2026-12-06 实测「ACS 回零」）：
+    1. 有跨品牌意图（不同品牌/对比/区别/各自）→ 不是专题，跨文档覆盖必须保留；
+    2. 去掉品牌名后还含全大写标识符（`E_TYPE`/`RSNAP`）→ 是词条型查询，按原来的
+       命令路+精排即可，放宽名额只会塞进同章无关词条；
+    3. 正文长度 ≤ TOPICAL_MAX_LEN —— 长问句往往带多个子问题，名额放宽反而稀释；
+    4. 候选确实集中（≤2 本文档）。候选都跨了三本手册，说明话题本来就跨产品。
+    """
+    q = (question or "").strip()
+    if not q or branding.has_cross_brand_intent(q):
+        return False
+    body = branding.strip_brand_names(q)
+    if textutil.command_terms(body):
+        return False
+    plain = "".join(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", body))
+    if len(plain) > TOPICAL_MAX_LEN:
+        return False
+    # 4. 候选是否真的集中：看按 RRF 排序的前 8 条里，同一本文档是否占 5 条以上。
+    #    用「集中度」而不是「文档数 ≤2」——诊断时发现候选池里常混进几篇日志笔记，
+    #    按文档数一刀切会把「ACS Autofocus 怎么标定」这种标准专题误判成跨产品问题。
+    #    目录路的整页块不参与统计：它们是被前置的「定位结果」，一本讲义命中 3 节就
+    #    占掉 3 个名额，会把「这本手册自己就占了 5 条」的真实集中度算散
+    #    （实测「ACS 回零」加目录路后 topical 从 True 翻成 False，keep 从 10 掉回 8）。
+    head = [c for c in (chunks or []) if not c.get("toc_hit")][:8]
+    if not head:
+        return True
+    counts: dict[tuple, int] = {}
+    for c in head:
+        key = _doc_key(c)
+        counts[key] = counts.get(key, 0) + 1
+    return max(counts.values()) >= min(5, len(head))
 
 
 # 第二类省略式追问：带限定词、但限定词不是手册里的命令名——「增量式介绍下」「说说增量式的」。
@@ -978,6 +1062,502 @@ def _expand_siblings(conn, chunks: list[dict], max_extra: int = 3,
     return out
 
 
+_SECTION_SEP = " / "
+_NUM_HEAD_RE = re.compile(r"^\s*(\d+(?:[.．]\d+)*)")
+
+
+def _title_depth(path: str) -> int | None:
+    """标题末段的编号层级：`2.1.17 HOME` → 3；`Table 4-2. Homing Methods` → None。"""
+    last = (path or "").split(_SECTION_SEP)[-1].strip()
+    m = _NUM_HEAD_RE.match(last)
+    if not m:
+        return None
+    return len(re.split(r"[.．]", m.group(1)))
+
+
+def _section_expand(conn, chunks: list[dict], max_extra: int | None = None,
+                    max_chars: int = TOPICAL_MAX_CHARS) -> list[dict]:
+    """按「节」回填：命中块之后同一节的连续块一并给模型，直到下一节标题开始。
+
+    为什么需要（2026-12-06 实测）：问「ACS 回零」，命中块标题是
+    `0 (default) - only one limit is detected / Table 4-2. Homing Methods`，
+    `_is_entry_title()` 把它当章节级/表名 → `_expand_siblings` 一块都没补，
+    于是 2.1.17 HOME 的 Syntax / Arguments / Example 全在 prompt 外面，
+    模型手里只剩一张方法表，只能写出两三段。
+
+    为什么用 seq 而不是标题前缀：PDF 解析出的 title_path 不可靠（`MFBDIR` 的取值表
+    被写成 `1.0.6 / Drive status`），按前缀 LIKE 要么漏、要么把整章几百块捞进来。
+    这里沿 seq 向后走，遇到「同级或更浅的新编号标题」即停，再叠页码/块数/字数上限。
+    """
+    if not chunks:
+        return chunks
+    extra_max = TOPICAL_MAX_EXTRA if max_extra is None else max_extra
+    ids = {c["id"] for c in chunks}
+    out: list[dict] = []
+    extra = 0
+    added_chars = 0
+    for c in chunks:
+        out.append(c)
+        if extra >= extra_max or added_chars >= max_chars:
+            continue
+        if c.get("source_type") != "manual" or not c.get("manual_id"):
+            continue
+        try:
+            rows = conn.execute(
+                "SELECT id, note_path, title_path, content, source_type, manual_id, page, seq"
+                " FROM chunk WHERE manual_id=? AND seq > (SELECT seq FROM chunk WHERE id=?)"
+                " ORDER BY seq LIMIT ?",
+                (c["manual_id"], c["id"], extra_max * 3),
+            ).fetchall()
+        except Exception as e:  # noqa: BLE001 —— 回填失败不影响主结果
+            logger.warning("按节回填失败：%s", str(e)[:120])
+            continue
+        anchor_title = (c.get("title_path") or "").split(_SECTION_SEP)[-1].strip()
+        anchor_depth = _title_depth(c.get("title_path") or "")
+        if anchor_depth == 1:
+            continue   # 章级标题下面是几十条互不相关的词条，按 seq 走只会补进噪声
+        page = c.get("page")
+        for r in rows:
+            if extra >= extra_max or added_chars >= max_chars:
+                break
+            nxt = dict(r)
+            if nxt["id"] in ids or is_toc_only(nxt):
+                continue
+            nxt_page = nxt.get("page")
+            if page and nxt_page and not 0 <= (nxt_page - page) <= 1:
+                break      # 跨两页以上：已经是别的内容
+            title = (nxt.get("title_path") or "").split(_SECTION_SEP)[-1].strip()
+            if title and title != anchor_title:
+                depth = _title_depth(nxt.get("title_path") or "")
+                if anchor_depth is None:
+                    # 锚点是表名/无编号（`Table 4-2. Homing Methods`）：遇到任何新的编号标题
+                    # 都算下一节。实测放宽成「depth ≤2」时，Table 4-2 后面会把 2.1.18 IMM
+                    # 整条命令补进来（与回零毫无关系）。
+                    if depth is not None:
+                        break
+                elif depth is not None and depth <= anchor_depth:
+                    break  # 新的同级/更浅标题：本节结束
+            text = nxt.get("content") or ""
+            if len(text) < 30:
+                continue   # 页眉页脚、表格线残渣
+            # 继承展示字段（直查出来的行没走 _enrich），否则 prompt 里会退化成「手册《4》」
+            nxt["manual_name"] = c.get("manual_name")
+            nxt["manual_brand"] = c.get("manual_brand")
+            nxt["customer"], nxt["project"] = c.get("customer"), c.get("project")
+            nxt["section_backfill"] = True
+            ids.add(nxt["id"])
+            out.append(nxt)
+            extra += 1
+            added_chars += len(text)
+    if extra:
+        logger.info("按节回填：补进 %d 块（%d 字）", extra, added_chars)
+    return out
+
+
+def _scope_manuals(conn, scope: dict) -> list[int] | None:
+    """范围里能落到哪些手册（页级索引只服务手册，笔记没有页码）。None = 不限。"""
+    mid = scope.get("manualId")
+    if mid:
+        try:
+            return [int(mid)]
+        except (TypeError, ValueError):
+            pass
+    if (scope.get("mode") or "") == "brand":
+        brands = scope.get("brands") or []
+        if not brands:
+            return None
+        rows = conn.execute(
+            "SELECT id FROM manual WHERE brand IN (%s)" % ",".join("?" * len(brands)), list(brands)
+        ).fetchall()
+        return [r[0] for r in rows] or None
+    return None
+
+
+def _page_backfill(conn, chunks: list[dict], question: str, scope: dict,
+                   groups: list[list[str]] | None = None) -> list[dict]:
+    """页级回填：术语定位到页 → 把整页补进资料。
+
+    与 `_section_expand` 的分工：那个沿 seq 往后拼**块**（不知道整页长什么样），
+    这个按 `manual_page` 给**整页**（表格、代码段完整），并且能命中精排盲区——
+    实测「ACS 回零」对【2-6】回零讲义 p2 精排只有 0.003，而页索引按「Homing」标题
+    直接把它排到第一。
+    """
+    if not chunks and not groups:
+        return []
+    terms = page_index.terms_of(question, [t for g in (groups or []) for t in g])
+    if not terms:
+        return []
+
+    # 只在「本次召回涉及的手册 + 范围手册」里补页：页回填的职责是补完整被切碎的
+    # 表/代码，不是替检索决定该看哪家品牌。不这么限的话，全库问「回零方式」时
+    # ZBasic 的 DATUM 三页会挤进来（它标题里有「回零」，term_score 还比 ACS 讲义高）。
+    # 非命中手册要求「标题命中」才收：ACSPL 的 `2.2.2 Homing Method 2` 该进，
+    # 只是正文顺带提 homing 的 p75 不该进。
+    anchor = []
+    for c in chunks:
+        mid = c.get("manual_id")
+        if mid and mid not in anchor:
+            anchor.append(mid)
+    anchor_set = set(anchor)
+    scope_ids = _scope_manuals(conn, scope)
+    ids = scope_ids or anchor
+    if not ids:
+        return []
+    hits = page_index.lookup(conn, terms, manual_ids=ids[:40], limit=12)
+    if not hits:
+        return []
+
+    covered = {(c.get("manual_id"), c.get("page")) for c in chunks if c.get("manual_id")}
+    out: list[dict] = []
+    used = 0
+    per_manual: dict[int, int] = {}
+    for h in hits:
+        if h["term_score"] < PAGE_BACKFILL_MIN_SCORE:
+            continue
+        if h["manual_id"] not in anchor_set and not h["title_hit"]:
+            continue
+        key = (h["manual_id"], h["page"])
+        if key in covered or not h["content"].strip():
+            continue
+        if per_manual.get(h["manual_id"], 0) >= PAGE_BACKFILL_PER_MANUAL:
+            continue
+        raw = h["content"].strip()
+        text = raw[:PAGE_BACKFILL_PAGE_CHARS] if PAGE_BACKFILL_PAGE_CHARS else raw
+        if used + len(text) > PAGE_BACKFILL_CHARS:
+            continue
+        out.append({
+            "id": -int(h["manual_id"] * 10000 + h["page"]),
+            "source_type": "manual",
+            "manual_id": h["manual_id"],
+            "manual_name": h["manual_name"],
+            "note_path": None,
+            "title_path": h["title"] or "",
+            "page": h["page"],
+            "content": text,
+            "rerank_score": None,
+            "page_hit": True,
+            "page_term_score": h["term_score"],
+        })
+        covered.add(key)
+        per_manual[h["manual_id"]] = per_manual.get(h["manual_id"], 0) + 1
+        used += len(text)
+        if len(out) >= PAGE_BACKFILL_MAX:
+            break
+    if out:
+        logger.info("页级回填：补进 %d 页（%d 字）", len(out), used)
+    return out
+
+
+EXAMPLE_MAX_PAGES = 2          # 示例补齐最多补几页
+EXAMPLE_MAX_CHARS = 4500       # 示例补齐总字数上限（示例页大多 1~2k 字）
+
+
+def _example_rows(conn, question: str, chunks: list[dict],
+                  groups: list[list[str]] | None = None) -> list[dict]:
+    """示例补齐：资料里一个示例都没有时，从**同一本手册**里捞含 Example 的那一页。
+
+    为什么单开一路（2026-12-07，用户要求「库里有示例就要给出来」）：
+    手册的示例块几乎都排在一节末尾——`2.1.17 HOME` 的示例就在 p75 最后 105 字里。
+    这类位置最容易被两种切法丢掉：块按 900 字切、取页按 2000 字截。截断问题已在
+    `pages_of` / `PAGE_BACKFILL_PAGE_CHARS` 里改成整页；这一路兜的是「示例页压根没被
+    召回」（问「限位怎么接」时 p77/p78 那几页 LIMIT 示例就没进候选）。
+
+    三个约束防止变成噪声源：
+    1. 只在现有资料**完全没有** Example 时触发；
+    2. 只在已命中手册内找（不跨品牌）；
+    3. 页内必须出现问题里的术语（至少 2 个，术语只取 ASCII 词，中文匹配不了英文手册）。
+    """
+    if not chunks:
+        return []
+    if any("example" in (c.get("content") or "").lower() for c in chunks):
+        return []                       # 已有示例，这一路没有增量
+    terms = page_index.terms_of(question, [t for g in (groups or []) for t in g])
+    terms = [t for t in terms
+             if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.#/+\-]{2,}", t or "")][:3]
+    # 品牌词不算「页内必须出现」：XSEG 的示例页上压根不会写 ACS，
+    # 要求 `ACS` + `XSEG` 同时出现等于把整本讲义筛掉（实测 0 条）。
+    try:
+        brand_words = {b.upper() for b in branding.brands_in_text(question)}
+    except Exception:  # noqa: BLE001
+        brand_words = set()
+    terms = [t for t in terms if t.upper() not in brand_words]
+    if not terms:
+        return []
+    ids: list[int] = []
+    for c in chunks:
+        mid = c.get("manual_id")
+        if mid and mid not in ids:
+            ids.append(mid)
+    if not ids:
+        return []
+    covered = {(c.get("manual_id"), c.get("page")) for c in chunks if c.get("manual_id")}
+    marks = ",".join("?" * len(ids))
+    ors = " OR ".join("lower(p.content) LIKE ?" for _ in terms)
+    try:
+        rows = conn.execute(
+            "SELECT p.manual_id, p.page, p.title, p.content, m.name FROM manual_page p"
+            " LEFT JOIN manual m ON m.id = p.manual_id"
+            f" WHERE p.manual_id IN ({marks}) AND lower(p.content) LIKE '%example%'"
+            f" AND ({ors})",
+            list(ids) + [f"%{t.lower()}%" for t in terms],
+        ).fetchall()
+    except Exception as e:  # noqa: BLE001 —— 补示例失败不能阻断检索
+        logger.warning("示例补齐查询失败（跳过）：%s", str(e)[:120])
+        return []
+    scored: list[tuple[int, int, object]] = []
+    owned = {t.upper() for t in terms}
+    # 已命中页的位置：示例页离它近，才更可能是「这一节的示例」，而不是别的章节在举例。
+    hit_pages: dict[int, list[int]] = {}
+    for c in chunks:
+        mid, pg = c.get("manual_id"), c.get("page")
+        if mid and pg:
+            hit_pages.setdefault(int(mid), []).append(int(pg))
+    for r in rows:
+        if (int(r["manual_id"]), int(r["page"])) in covered:
+            continue
+        low = (r["content"] or "").lower()
+        hit = sum(1 for t in terms if t.lower() in low)
+        if hit < min(2, len(terms)):
+            continue
+        # 标题里出现了「别的命令名」就跳过：`2.1.19 KILL/KILLALL` 那页也有 Example
+        # 和 limit 字样，但它的示例讲的是 KILL，补进来只会让模型答偏。
+        caps = re.findall(r"(?<![A-Za-z])[A-Z][A-Z0-9_]{2,}(?![A-Za-z])", r["title"] or "")
+        if any(c not in owned for c in caps):
+            continue
+        title_low = (r["title"] or "").lower()
+        if "revision" in title_low or "history" in title_low:
+            continue        # 修订历史整页都是「xxx example」这种变更记录，不是示例
+        title_hit = sum(1 for t in terms if t.lower() in title_low)
+        near = any(abs(int(r["page"]) - q) <= 5
+                   for q in hit_pages.get(int(r["manual_id"]), []))
+        if not title_hit and not near:
+            continue        # 既不沾标题、也不挨着已命中页：基本是别处在举例
+        scored.append((title_hit, hit, r))
+    # 标题命中的优先（「7.4 Home Switch」这种就是本节示例），再看正文命中数
+    scored.sort(key=lambda x: (-x[0], -x[1], int(x[2]["page"])))
+    out: list[dict] = []
+    used = 0
+    for _th, _hit_n, r in scored:
+        if len(out) >= EXAMPLE_MAX_PAGES:
+            break
+        text = (r["content"] or "").strip()
+        if not text or toc_index._toc_like(text):  # noqa: SLF001
+            continue
+        if used + len(text) > EXAMPLE_MAX_CHARS:
+            continue
+        mid, pg = int(r["manual_id"]), int(r["page"])
+        out.append({
+            "id": -int(mid * 10000 + pg),
+            "source_type": "manual",
+            "manual_id": mid,
+            "manual_name": r["name"] or "",
+            "page": pg,
+            "title_path": (r["title"] or "") + "（含示例）",
+            "content": text,
+            "example_hit": True,
+        })
+        used += len(text)
+    if out:
+        logger.info("示例补齐：补进 %d 页（%d 字）", len(out), used)
+    return out
+
+
+def _toc_rows(conn, sections: list[dict], pred=None) -> list[dict]:
+    """目录路取页（L3 → L4）：命中章节的起始页，整页作为候选。
+
+    为什么给整页而不是「该节的块」：目录只负责定位（这一节从第几页起），
+    答案往往是这页上的一张表、一段代码或一条命令示例——块是 900 字切的，
+    取块就退回到老的碎块问题。整页有字数封顶（TOC_MAX_CHARS）兜住。
+
+    每节取几页**按页密度自适应**（2026-12-07）：培训讲义一页只有 200 字左右
+    （【2-6】回零 19 页共 4122 字），固定 2 页会把「八种方式」这一节砍掉一半；
+    手册一页 1300 字，取 2 页已经够。按 1100 字/节折算，夹在 2~6 页之间。
+    """
+    out: list[dict] = []
+    used = 0
+    density: dict[int, int] = {}
+    for sec in sections:
+        mid = int(sec.get("manual_id") or 0)
+        if mid not in density:
+            try:
+                row = conn.execute(
+                    "SELECT avg(length(content)) a FROM manual_page WHERE manual_id=?",
+                    (mid,),
+                ).fetchone()
+                density[mid] = int(row["a"] or 0) if row else 0
+            except Exception:  # noqa: BLE001
+                density[mid] = 0
+
+    # 薄讲义整本给（2026-12-07）：培训 PPT 一页只有 200 字上下，一本 24 页总共四千字，
+    # 但目录里被拆成八个一级节（八种回零方式各一节）。按节只能挑到 2~3 节，
+    # 而答案恰恰要「八种方式并列 + 各自代码」。整本拼成一条，既省名额又不漏节。
+    whole: dict[int, dict] = {}
+    for sec in sections:
+        mid = int(sec.get("manual_id") or 0)
+        if not (0 < density.get(mid, 0) < 420) or mid in whole:
+            continue
+        try:
+            rows = conn.execute(
+                "SELECT page, title, content FROM manual_page WHERE manual_id=?"
+                " AND page > 1 ORDER BY page",
+                (mid,),
+            ).fetchall()
+        except Exception:  # noqa: BLE001
+            continue
+        parts: list[str] = []
+        pages_used: list[int] = []
+        acc = 0
+        for r in rows:
+            body = (r["content"] or "").strip()
+            if not body or toc_index._toc_like(body):  # noqa: SLF001
+                continue            # 封面/目录页不算正文
+            if acc + len(body) > TOC_WHOLE_CHARS:
+                break
+            parts.append(f"【p{r['page']}】{body}")
+            pages_used.append(int(r["page"]))
+            acc += len(body)
+        text = "\n".join(parts).strip()
+        if len(text) < 400:
+            continue
+        name = sec.get("manual_name") or ""
+        item = {
+            "id": -int(3_000_000_000 + mid),
+            "note_path": None,
+            "source_type": "manual",
+            "manual_id": mid,
+            "manual_brand": sec.get("brand") or "",
+            "manual_name": name,
+            "title_path": f"{name}（整本讲义 p{rows[0]['page'] if rows else 2}-{rows[-1]['page'] if rows else 0}）",
+            "page": int(pages_used[0]) if pages_used else 2,
+            "content": text,
+            "toc_hit": True,
+            "page_hit": True,
+            "toc_score": float(sec.get("score") or 0),
+            "rerank_text": text[:700],
+            "catalog_hit": True,
+            "catalog_section": 200 + len(whole),
+            "rerank_score": None,
+        }
+        if pred is not None and not pred(item):
+            continue
+        whole[mid] = item
+        out.append(item)
+        used += len(text)
+
+    for idx, sec in enumerate(sections):
+        mid = int(sec.get("manual_id") or 0)
+        if mid in whole:
+            continue            # 这本讲义已经整本给了，不再按节重复取页
+        avg = density.get(mid) or 1300
+        span = max(1, int(sec.get("page_end") or 0) - int(sec.get("page") or 0) + 1)
+        n_pages = min(span, max(2, min(6, -(-1100 // max(120, avg)))))
+        try:
+            pages = toc_index.pages_of(conn, sec, max_pages=n_pages)
+        except Exception:  # noqa: BLE001
+            continue
+        for p in pages:
+            text = p["content"]
+            if out and used + len(text) > TOC_MAX_CHARS:
+                break
+            item = {
+                # 负数 id：这些页不是 chunk 表里的行，引用落库时按 NULL 处理。
+                # 前缀 2e9 与页级回填（1e4 量级）隔开，避免两条路撞同一个合成 id。
+                "id": -int(2_000_000_000 + sec["manual_id"] * 10000 + p["page"]),
+                "note_path": None,
+                "source_type": "manual",
+                "manual_id": sec["manual_id"],
+                "manual_brand": sec.get("brand") or "",
+                "manual_name": p["manual_name"] or sec.get("manual_name") or "",
+                "title_path": sec["title"],
+                "page": p["page"],
+                "content": text,
+                "toc_hit": True,
+                "page_hit": True,
+                # 目录节的匹配分：收尾时用它判断「这页该不该留」——标题硬命中（≥1.5）
+                # 的整页即使精排分低也是答案本身，不能按精排分丢（见 _slim_toc）。
+                "toc_score": float(sec.get("score") or 0),
+                # 精排只看页首：整页 2000 字里大半是邻节内容，会被 reranker 压到 0.00x。
+                "rerank_text": text[:700],
+                # 复用目录映射的两条通道（配额豁免 / 前置），但用 100+ 偏移把
+                # 「toc 第 0 节」和「catalog 第 0 节」分开，前置时各占各的名额。
+                "catalog_hit": True,
+                "catalog_section": 100 + idx,
+                "rerank_score": None,
+            }
+            if pred is not None and not pred(item):
+                continue
+            out.append(item)
+            used += len(text)
+    if out:
+        logger.info("目录路：%s → %d 页（%d 字）",
+                    [s["title"][:32] for s in sections], len(out), used)
+    return out
+
+
+def _slim_toc(chunks: list[dict]) -> list[dict]:
+    """收拾目录路的整页块：同页去重 + 丢掉精排明显不认的整页。
+
+    两个坑（2026-12-07 实测）：
+    1. 整页覆盖了该页所有块，原块的正文能在这页里原样找到 → 白占一个名额，
+       模型还会把同一段讲两遍（「Home to Limit Switch and」p18 就是这样出现两次）；
+    2. 目录匹配按标题字面，可能选中「3.4 Commutation Variables」这种泛章节，
+       整页 1300 字精排只有 0.083 —— 留下它只会稀释真正命中的那节。
+    """
+    toc_text = {(c.get("manual_id"), c.get("page")): (c.get("content") or "")
+                for c in chunks if c.get("toc_hit")}
+    # 「整本讲义」那一块（3e9 前缀）已经把该手册的每一页都拼进去了：同手册的
+    # 碎块和单页再留着只会让模型把同一段讲两遍，还白占名额。
+    whole_manuals = {
+        c.get("manual_id") for c in chunks
+        if c.get("toc_hit") and int(c.get("id") or 0) <= -3_000_000_000
+    }
+    out: list[dict] = []
+    for c in chunks:
+        if not c.get("toc_hit") and c.get("manual_id") in whole_manuals:
+            continue
+        if c.get("toc_hit"):
+            rs = c.get("rerank_score")
+            # 只删「又长又低分」的整页：泛章节（3.4 Commutation Variables，1300 字 / 0.083）
+            # 该删；接线图那种短页（Home to Limit Switch，131 字）精排天然低分但正是答案。
+            # 但「标题硬命中」的整页（toc_score ≥1.5，如 §2.1.17 HOME）不受精排分影响：
+            # 整页越长精排越吃亏，按分数丢掉的恰恰是参数表、代码示例所在的那几页。
+            if (len(chunks) > 1 and rs is not None and float(rs) < 0.15
+                    and len(c.get("content") or "") > 600
+                    and float(c.get("toc_score") or 0) < 1.5):
+                continue
+            out.append(c)
+            continue
+        whole = toc_text.get((c.get("manual_id"), c.get("page")))
+        if whole:
+            body = (c.get("content") or "").strip()
+            if body and body[:120] in whole:
+                continue        # 这一页已经整页给了，块不必再占位
+        out.append(c)
+    return out
+
+
+def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[dict]:
+    """把「标题硬命中」的整页补回结果，插在最前面。
+
+    为什么必须补（2026-12-07 实测）：跨语言精排天然给整页打低分——中文问句 ×
+    英文整页 2000 字，`§2.6.3 MASTER` 只有 0.05，而 p130 那个 12 字的碎片块
+    「1 - Master >」（其实是 SPICFG 的 Mode 取值）能拿 0.82。名额分配按精排分走，
+    整页第一个出局，只剩碎片块进 prompt，模型只能答「只检索到标题，无法展开」。
+    toc_score ≥1.5 表示标题按字面硬命中了这一节（见 toc_index.lookup 的 bare_hit），
+    它是比精排更强的「这一节就是答案」的证据，不受精排分裁剪。
+    """
+    have = {c.get("id") for c in chunks}
+    cands = [
+        c for c in pool
+        if c.get("id") not in have and c.get("toc_hit")
+        and float(c.get("toc_score") or 0) >= 1.5 and len(c.get("content") or "") >= 300
+    ]
+    # 按目录匹配分挑，不按精排分：这一路的意义就是绕开精排对整页的低估。
+    cands.sort(key=lambda c: -float(c.get("toc_score") or 0))
+    extra = cands[:limit]
+    return extra + chunks if extra else chunks
+
+
 def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
              min_similarity: float | None = None, rerank: dict | None = None,
              history_hint: str | None = None) -> dict:
@@ -1033,13 +1613,33 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     if xq["terms"]:
         logger.info("查询扩展（%s）：%r → %s", xq["source"], search_q, xq["terms"])
 
+    # 目录路（L3，2026-12-07）：按章节标题定位 → 页码范围 → 直读整页。
+    # 放在 catalog 之前，是因为它能**省掉**那次 LLM 调用：问题里的概念在目录里
+    # 有明确落点（「回零」→ Homing Methods）时，没必要再让模型从 200 条章节里猜一遍。
+    toc_secs: list[dict] = []
+    toc_rows: list[dict] = []
+    if params.get("toc_route", True):
+        try:
+            toc_ids = _scope_manuals(conn, scope)
+            toc_secs = toc_index.lookup(conn, search_q, manual_ids=toc_ids,
+                                        limit=TOC_MAX_SECTIONS, per_manual=4)
+            if toc_secs:
+                toc_rows = _toc_rows(conn, toc_secs, pred)
+        except Exception as e:  # noqa: BLE001 —— 目录路失败绝不能阻断检索
+            logger.warning("目录路失败（跳过）：%s", str(e)[:160])
+
     # 目录映射路（第二层，2026-12-02）：中文黑话 → 手册章节标题。
     # 「位置触发」「飞拍」这类说法没有稳定的中英对照——手册里叫 Position Event Generation，
     # 直译成 position trigger 反而 0 命中。这条路不打字面，而是把手册目录摊给 LLM，
     # 让它按功能语义挑最相关的 1~3 个章节，再回表取块，作为独立一路进 RRF。
-    # 术语表已经认出来的概念不再走这条路（多花 2~4s 选章节，边际收益很低）。
+    # 术语表已经认出来的概念不再走这条路（多花 2~4s 选章节，边际收益很低）；
+    # 目录路已经命中章节时同样跳过——那是同一个「按目录定位」的便宜版本。
     cq = {"sections": [], "source": "", "candidates": 0}
-    if params.get("catalog_expand", True) and not xq.get("glossary_hit"):
+    # 「目录路真的命中了」才跳过 catalog：分数够高说明标题里有实打实的概念词。
+    # 若只看「有没有条目」，「位置触发」这类问题会被「关闭对位置误差检测」这种
+    # 撞 2-gram 的假命中占位，反而把唯一能认出 PEG 的 catalog 路关掉。
+    toc_strong = bool(toc_secs) and max(s["score"] for s in toc_secs) >= 2.5
+    if params.get("catalog_expand", True) and not xq.get("glossary_hit") and not toc_strong:
         try:
             cq = catalog.select(conn, search_q, scope, allow_llm=params.get("catalog_llm", True))
         except Exception as e:  # noqa: BLE001 —— 目录映射失败绝不能阻断检索
@@ -1063,6 +1663,8 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         "expanded_source": xq["source"],
         "catalog": [s.as_dict() for s in cq["sections"]],
         "catalog_source": cq["source"],
+        "toc": [{"manual_id": s["manual_id"], "title": s["title"], "page": s["page"],
+                 "page_end": s["page_end"], "score": s["score"]} for s in toc_secs],
     }
 
     # 非全库范围时两路都要过取：scope 过滤发生在召回之后，先截断会让范围内的块
@@ -1149,6 +1751,9 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 但它带推测成分（选错就会引入噪声），所以不压过命令名精确匹配，交给精排裁决。
     if cat_rows:
         weighted.append((cat_rows, CATALOG_WEIGHT))
+    # 目录路：章节标题字面命中，比 catalog 的猜测更确定，权重同档
+    if toc_rows:
+        weighted.append((toc_rows, TOC_WEIGHT))
 
     scores: dict[int, float] = {}
     first: dict[int, dict] = {}
@@ -1176,6 +1781,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 按正文哈希去重，保留排名靠前的那一条（名字更准确的那本通常分更高）。
     seen_text: set[str] = set()
     cat_meta = {c["id"]: c.get("catalog_section") or 0 for c in cat_rows}
+    cat_meta.update({c["id"]: c.get("catalog_section") or 0 for c in toc_rows})
     for cid, score in sorted(scores.items(), key=lambda kv: -kv[1]):
         chunk = first[cid]
         chunk["rrf_score"] = round(score, 6)
@@ -1213,6 +1819,16 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                 break
         merged.extend(extra)
 
+    # 专题型问题（2026-12-06）：短问句 + 单一对象（「ACS 回零」）。判定放在候选池成型之后，
+    # 因为要看命中是否集中在一两本文档；放宽的是「名额 + 单文档配额 + 按节回填」三件事。
+    # 必须在 _catalog_first 之前判：前置会把目录块挪到最前，集中度算的是「候选分布」，
+    # 不是「谁被前置了」（实测加目录路后「ACS 回零」被判成 False，keep 从 10 掉回 8）。
+    topical = _is_topical(search_q, merged) or (
+        # 目录路命中「章/节级」（1~2 级）也是同一判据的更硬版本：能落到某一节，
+        # 说明问题有明确的功能对象，不是跨产品对比。词条级（E_TYPE / RSNAP）不算——
+        # 那类查询要的是单条定义，放宽名额只会塞进同章无关词条。
+        bool(toc_secs) and all(int(s.get("level") or 1) <= 2 for s in toc_secs))
+
     # 目录命中的块前置，目的是**保证进候选池**（送精排的那批），不是决定最终顺序——
     # 最终顺序仍由精排分排。目录块 rrf 分天然偏低，不前置会在 _diversify 的 15 条里
     # 只剩一条（实测「位置触发怎么配置」选中三节，候选池里只留下 1 块）。
@@ -1226,6 +1842,9 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             # 用户指定的几本里，砍掉只会把同一本手册的相邻词条挤出去（实测品牌=ACS 问
             # 「反馈类型」，E2_TYPE 那两节被配额挡在精排之外）。
             quota = fetch_limit if wide else _per_doc_quota(merged, fetch_limit)
+            if topical:
+                # 专题问题候选本就集中在一本手册，按「公平份额」抽会把同节的块抽走
+                quota = max(quota, TOPICAL_DOC_CAP)
             merged = _diversify(merged, fetch_limit, per_doc=quota)
             before = merged
             # 精排用 rerank_q（中文原句，保留品牌词，见 _rerank_query）；
@@ -1233,13 +1852,44 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             scored = reranker.rerank_scored(rerank_q, merged, model_path)
             if scored is not None:
                 # 精排后不直接截断，再按文档分配最终名额（跨产品覆盖）
-                merged = _select_with_coverage(scored, rerank["keep"], focus or rerank_q)
+                keep = TOPICAL_KEEP if topical else rerank["keep"]
+                cap = TOPICAL_DOC_CAP if topical else DOC_CAP
+                merged = _select_with_coverage(scored, keep, focus or rerank_q, per_doc_cap=cap)
                 merged = _expand_siblings(conn, merged)
+                if topical and params.get("section_expand", True):
+                    merged = _section_expand(conn, merged)
+                # 页级回填放在最后：前两步都只在「块」里找，被切碎的表/代码只有整页才还原。
+                pages = ([] if not params.get("page_backfill", True) else
+                         _page_backfill(conn, merged, search_q, scope,
+                                        query_expand.glossary_groups(search_q)))
+                merged = merged + pages
+                # 示例补齐：资料里一个示例都没有时，补捞同手册含 Example 的那页。
+                if params.get("example_backfill", True):
+                    merged = merged + _example_rows(
+                        conn, search_q, merged, query_expand.glossary_groups(search_q))
+                merged = _rescue_toc(merged, scored)
+                merged = _slim_toc(merged)
                 return {"chunks": merged, "vector_used": vector_used, "reranked": True,
-                        "rerank_candidates": len(before), **trace}
-    merged = _select_with_coverage(merged, top_k, focus or rerank_q or search_q)
+                        "rerank_candidates": len(before), "topical": topical,
+                        "page_backfill": len(pages), **trace}
+    keep = TOPICAL_KEEP if topical else top_k
+    cap = TOPICAL_DOC_CAP if topical else DOC_CAP
+    pool = merged            # 截断前的候选池：_rescue_toc 要从里面捞回被挤掉的整页
+    merged = _select_with_coverage(merged, keep, focus or rerank_q or search_q, per_doc_cap=cap)
     merged = _expand_siblings(conn, merged)
-    return {"chunks": merged, "vector_used": vector_used, "reranked": False, **trace}
+    if topical and params.get("section_expand", True):
+        merged = _section_expand(conn, merged)
+    pages = ([] if not params.get("page_backfill", True) else
+             _page_backfill(conn, merged, search_q, scope,
+                            query_expand.glossary_groups(search_q)))
+    merged = merged + pages
+    if params.get("example_backfill", True):
+        merged = merged + _example_rows(
+            conn, search_q, merged, query_expand.glossary_groups(search_q))
+    merged = _rescue_toc(merged, pool)
+    merged = _slim_toc(merged)
+    return {"chunks": merged, "vector_used": vector_used, "reranked": False,
+            "topical": topical, "page_backfill": len(pages), **trace}
 
 
 # ---- Prompt 组装 --------------------------------------------------------------
@@ -1264,6 +1914,27 @@ SYSTEM_PROMPT = (
     "2a. 资料中标「网络」的条目来自互联网（非本机手册/笔记）：引用时除角标外，"
     "还要在句中点明来源网站（如\"据 XXX 站介绍\"）；它与手册/笔记冲突时以手册/笔记为准，"
     "也不要用网络资料补充资料里没有的具体参数、型号或数值；\n"
+    "2c. 示例必须给出：资料里若有示例代码、ACSPL+ 程序段、参数设置序列、接线/操作步骤"
+    "（常以 Example 段落出现，或表现为成行的命令），必须用代码块原样抄出来——保留变量名、"
+    "参数值、注释与大小写——并与前面的解释配合给出；不得只做文字概述、不得省略其中的参数，"
+    "也不得把它改写成散文。资料里确实没有示例时，在相应段落末尾写一句"
+    "\"本节资料未提供示例\"即可（整篇答案点到一次就够，不必每节重复），不要自己编一个；\n"
+    "2d. 指令/参数类问题要写全（问到某条指令、命令、参数或变量，如 MASTER、JOG、E_TYPE）："
+    "按「作用 → 语法与参数 → 示例 → 注意事项」四段展开，资料里有的每一段都要给到细节，"
+    "不能只写一两句概括：①作用=做什么、作用在哪个轴/对象、默认状态是什么；"
+    "②语法=原样抄手册的 Syntax 行，参数、开关选项逐条列出，给出取值、单位、默认值与约束；"
+    "③示例=按 2c 用代码块原样给出，有几条给几条；"
+    "④注意事项=生效与终止条件、必须在前/后执行的指令、会触发的报错或报警、相关变量、"
+    "固件或版本要求（手册里常写在 Comments / Note / Items 段）。"
+    "资料里缺哪一段，就在该段写\"资料未给出\"，不要跳过，更不要自己补；\n"
+    "2e. 与本指令相关的其它指令只报名字：手册常列 Related Commands / Related Variables"
+    "（如 MASTER 的 SLAVE、GO、HALT、KILL/KILLALL），用户问的是本指令，这些只用一句话"
+    "说明它和本指令的关系（如\"SLAVE 承接 MASTER 建立的主从关系并发起运动\"），"
+    "不再展开它们的语法、参数和示例；同一节里相邻的另一条指令（如 2.6.3.1 SLAVE）同理，"
+    "除非用户本轮就是在问它；\n"
+    "2f. 片段只有章节目录行、没有正文时（形如单独一行的\"2.6.3 MASTER\"），"
+    "不得据此写\"手册只给了标题、无法展开\"：要再看其它片段和整页里是否已有该指令的正文；"
+    "整批资料确实都没有正文，才写\"知识库中未找到该指令的详细说明\"；\n"
     "3. 若资料来自多本不同产品的手册，按手册分组说明：同一功能在不同产品里"
     "指令名/写法可能不同（如一本叫 JOG，另一本叫 J），要分别给出各自的手册名、"
     "指令写法、语法、参数与取值范围，并指出差异；不要只讲其中一本，也不要因为"
@@ -1296,11 +1967,18 @@ def _weak_hit(chunks: list[dict], result: dict) -> bool:
 
     目录映射（catalog）命中的块分数天然偏低（跨语言 0.2~0.6），它们是「按语义猜到的
     章节」，不能因为分数低就判成未命中——那会把「位置触发 → PEG」这类最好的召回也丢掉。
+    专题型问题（result["topical"]）另用一档更低的阈值，理由见 TOPICAL_WEAK_RERANK。
     """
     if not chunks or not result.get("reranked") or result.get("catalog"):
         return False
+    # 页级索引按标题定位到了「讲这个主题的那一页」（page_index 权重：标题 3 倍于正文）：
+    # 这类页没有精排分，但它是比精排更强的证据——实测「ACS 回零」精排 0.421 判弱命中，
+    # 而页索引把【2-6】回零讲义 p2 排第一。有它就不该再调联网。
+    if any(c.get("page_hit") for c in chunks):
+        return False
     top = max((float(c.get("rerank_score") or 0) for c in chunks), default=0.0)
-    return top < WEAK_HIT_RERANK
+    threshold = TOPICAL_WEAK_RERANK if result.get("topical") else WEAK_HIT_RERANK
+    return top < threshold
 
 
 def _concept_missing(chunks: list[dict], groups: list[list[str]]) -> bool:
@@ -1480,7 +2158,10 @@ def _insert_citations(conn, message_id: int, chunks: list[dict]) -> None:
             message_id, seq, c["source_type"],
             c["note_path"] or ((c.get("manual_name") or f"手册#{c['manual_id']}") if c["manual_id"] else "未知"),
             c["title_path"], c["page"], c["content"][:200],
-            c["note_path"], c["manual_id"], c["id"],
+            c["note_path"], c["manual_id"],
+            # 页级回填的合成块 id 是负数（不对应 chunk 表行），写进去会撞外键；
+            # 引用仍然可溯源到「手册 + 页码」，只是没有具体块 id。
+            c["id"] if isinstance(c["id"], int) and c["id"] > 0 else None,
         )
         for attempt in range(3):
             try:
@@ -1744,9 +2425,10 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             # 全是 PLC 章节概览、top rerank 0.818，可 probe/latch/探针/回零 一个都没有。
             # 分数高不代表答得上，这里补上 `_weak_hit` 看不出的那一类。
             # catalog 命中时豁免：目录映射本来就是「按语义猜章节」，术语未必出现。
+            # 目录路同样豁免：命中「Homing Methods」这节并不代表这页正文里写着「回零」。
             concept_groups = query_expand.glossary_groups(query_expand.normalize(question))
             concept_missing = bool(chunks) and not result.get("catalog") \
-                and _concept_missing(chunks, concept_groups)
+                and not result.get("toc") and _concept_missing(chunks, concept_groups)
             if concept_missing:
                 logger.info("本地 %d 条片段未覆盖问题概念（%s），按未命中处理",
                             len(chunks), " / ".join("|".join(g[:2]) for g in concept_groups))

@@ -154,7 +154,16 @@ def rerank_scored(query: str, candidates: list[dict], model_path: str) -> list[d
         return None
 
     # 打分输入：标题 + 正文（与向量化的输入口径一致，标题能代表块主题）
-    texts = [(c.get("title_path") or "") + "\n" + (c.get("content") or "") for c in candidates]
+    # 候选可自带 `rerank_text`：目录路给的是整页（2000 字），整页里大半是与问题无关的
+    # 邻节内容，bge-reranker 会把长文档系统性压到 0.00~0.05（实测 §2.1.17 HOME 整页
+    # 0.0045，而同页前 700 字才是参数表）。这时用「标题 + 页首」打分更接近真实相关性，
+    # 但喂给模型的仍是整页——打分口径和取文口径本来就可以不同。
+    texts = []
+    for c in candidates:
+        body = c.get("rerank_text")
+        if not body:
+            body = c.get("content") or ""
+        texts.append((c.get("title_path") or "") + "\n" + body)
     t0 = time.perf_counter()
     try:
         scores = _pair_scores(query, texts)

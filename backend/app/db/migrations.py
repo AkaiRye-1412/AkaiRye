@@ -173,6 +173,53 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v14 完成（联网来源 rag_web_citation）")
 
+    if 15 not in applied:
+        # 页级索引（2026-12-07）：把 900 字切块按 (manual_id, page) 聚回整页。
+        # 对应 vault 四层检索链的 L1（术语→页码）与 L4（直读该页）——块级检索会把
+        # 参数表/代码段切开（实测回零讲义 24 页被切成 51 块），既赢不了精排也拼不完整。
+        # 本表是 chunk 的派生数据（源数据仍是 chunk），可随时 rebuild，不涉向量化。
+        conn.executescript(_PAGE_INDEX_V15_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(15, 'manual_page', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v15 完成（页级索引 manual_page：块级→页级回填用）")
+
+    if 16 not in applied:
+        # 目录索引（2026-12-07）：每本手册的「章节 → 页码范围」。
+        # 对应 vault 四层检索链的 L3（读章节索引，拿到页码范围再直读该页）。
+        # 来源两条：PDF 书签（get_toc，权威）优先；无书签的讲义用 chunk.title_path
+        # 的前缀派生（正文标题识别结果）。同样是派生数据，可随时 rebuild。
+        conn.executescript(_TOC_INDEX_V16_SQL)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(16, 'manual_toc', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v16 完成（目录索引 manual_toc：章节→页码范围）")
+
+
+# v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
+# 排查「某本目录为什么不对」时要先看它走的是哪一条。
+_TOC_INDEX_V16_SQL = """
+CREATE TABLE IF NOT EXISTS manual_toc (
+    manual_id INTEGER NOT NULL,
+    seq       INTEGER NOT NULL,
+    level     INTEGER NOT NULL,
+    title     TEXT    NOT NULL,
+    path      TEXT,
+    page      INTEGER NOT NULL,
+    page_end  INTEGER NOT NULL,
+    source    TEXT    NOT NULL DEFAULT 'heading',
+    PRIMARY KEY (manual_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_toc_manual ON manual_toc (manual_id, page);
+CREATE INDEX IF NOT EXISTS idx_manual_toc_title ON manual_toc (title);
+"""
+
 
 # v3：M7 存量整理（03 文档 6 章三期表预留的落位）。
 # - cleanup_item.before_content 保存执行前的完整原文，回滚按字节还原（只写头部 ≠ 只回滚头部：
@@ -313,6 +360,23 @@ CREATE TABLE IF NOT EXISTS rag_web_citation (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rag_web_citation_message ON rag_web_citation (message_id, seq);
+"""
+
+
+# v15：页级索引。chunk 是 900 字切块（PDF 段落感知），页表把它按 (manual_id, page) 聚回整页。
+# 用途：① 术语 → 手册+页码 定位（对应 vault 的 _keywords.tsv）；
+#      ② 命中碎片时整页回填（对应 vault 的「L4 直读 PDF 该页」，表格/代码不被切开）。
+# 不含向量、不参与 FTS，随时可由 chunk 重建（见 services/page_index.rebuild）。
+_PAGE_INDEX_V15_SQL = """
+CREATE TABLE IF NOT EXISTS manual_page (
+    manual_id INTEGER NOT NULL,
+    page      INTEGER NOT NULL,
+    title     TEXT,                 -- 该页标题（块 title_path 末段 / 书签），定位用
+    chars     INTEGER,              -- 整页字数（估算 prompt 预算）
+    content   TEXT,                 -- 整页正文（同页块去重叠拼接）
+    PRIMARY KEY (manual_id, page)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_page_page ON manual_page (manual_id, page);
 """
 
 
