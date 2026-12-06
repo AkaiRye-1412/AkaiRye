@@ -140,15 +140,11 @@ function buildRuntime(tab: TerminalTab): TabRuntime {
       }
       return true // 无选区，让 xterm 发送中断信号
     }
-    // Ctrl+V：读取剪贴板并粘贴到终端（发送给后端 PTY）
-    if (ctrl && ev.key.toLowerCase() === 'v') {
-      void navigator.clipboard.readText().then((text) => {
-        if (text) rt.term.paste(text)
-      }).catch(() => {
-        /* 剪贴板读取失败则忽略，用户仍可用右键粘贴 */
-      })
-      return false
-    }
+    // Ctrl+V：这里**只拦不粘**。返回 false 是为了不让 xterm 把 ^V 当 \x16 发给 shell；
+    // 真正的粘贴走浏览器原生 paste 事件（bindPaste 统一接一次）。
+    // 2026-12-06 修：以前这里 readText + term.paste，原生 paste 同时又粘一遍，
+    // 结果剪贴板内容被输入两次（`git commmit ...git commmit ...`）。
+    if (ctrl && ev.key.toLowerCase() === 'v') return false
     return true
   })
   const rt: TabRuntime = {
@@ -171,14 +167,25 @@ function wsUrl(tabId: string): string {
   return `${proto}://${location.host}/ws/terminal/${tabId}`
 }
 
-// 右键 / 系统粘贴：监听终端容器的 paste 事件，把剪贴板文本喂给 xterm（触发 onData 发到后端）。
-// webview 里浏览器原生 paste 有时不落到 xterm 的 textarea，这里显式兜底。
+// 粘贴的唯一入口：监听终端容器的 paste 事件，把剪贴板文本喂给 xterm（触发 onData 发到后端）。
+//
+// 必须在**捕获阶段**接管，并且 preventDefault + stopPropagation：
+// xterm 的隐藏 textarea 自己也有 paste 监听（它靠这条路径粘一次），如果只叠加一层，
+// 同一次 Ctrl+V 会粘两遍（2026-12-06 用户实测：`git commmit ...git commmit ...`）。
+// 捕获阶段先到、stopPropagation 掐断后续，preventDefault 挡住往 textarea 里插入，全局只留这一次。
 function bindPaste(rt: TabRuntime, host: HTMLElement) {
-  host.addEventListener('paste', (e: Event) => {
-    const ce = e as ClipboardEvent
-    const text = ce.clipboardData?.getData('text') ?? ''
-    if (text) rt.term.paste(text)
-  })
+  host.addEventListener(
+    'paste',
+    (e: Event) => {
+      const ce = e as ClipboardEvent
+      const text = ce.clipboardData?.getData('text') ?? ''
+      if (!text) return
+      ce.preventDefault()
+      ce.stopPropagation()
+      rt.term.paste(text)
+    },
+    true,
+  )
 }
 
 // 写入终端输出：直接交给 xterm 自然渲染。
