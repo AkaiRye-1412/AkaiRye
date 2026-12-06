@@ -153,7 +153,7 @@ def test_digest_falls_back_to_start_date_when_no_sections(bare_client):
     monday = date.today() - timedelta(days=date.today().weekday())
 
     assert body["count"] == 1  # 丙客户补 1 条；丁（老卡片）、戊（空壳）都不算
-    line = next(ln for ln in text.splitlines() if ln.startswith(f"{_weekday(monday)}："))
+    line = next(ln for ln in text.splitlines() if ln.startswith("- 丙客户"))
     assert "丙客户" in line
     assert "问题描述：使用探针回零，失败" in line
     # 没写「处理/结果」时退回「排查步骤」，且标题词不进正文
@@ -184,20 +184,26 @@ def test_digest_format_and_seven_days(client):
     for i in range(7):
         d = monday + timedelta(days=i)
         assert any(ln.startswith(f"{_weekday(d)}") for ln in text.splitlines())
-    # 同一天多个客户：日期字样只出现一次，其余客户缩进对齐，各自仍带「问题描述/处理结果」
-    lines = [ln for ln in text.splitlines() if ln.startswith(f"{_weekday(monday)}：")]
-    assert len(lines) == 1
-    assert all("问题描述：" in ln and "处理结果：" in ln for ln in lines)
-    assert all(" · " not in ln for ln in lines)
-    rest = [ln for ln in text.splitlines() if ln.startswith("　　")]
-    assert len(rest) == 1 and "问题描述：" in rest[0] and "处理结果：" in rest[0]
+    # 同一天多个客户：星期字样只出现一次（独占一行当小标题），客户各占一个列表项
+    assert any(ln == f"{_weekday(monday)}：" for ln in text.splitlines())
+    items = [ln for ln in text.splitlines() if ln.startswith("- ")]
+    assert len(items) == 2
+    assert all("问题描述：" in ln and "处理结果：" in ln for ln in items)
+    assert any("甲客户" in ln for ln in items) and any("乙客户" in ln for ln in items)
+    # 不再有全角空格续行：折行交给渲染器，列表项自带悬挂缩进
+    assert not any(ln.startswith("　") for ln in text.splitlines())
     # 正文里不再出现任何日期（文件名的日期足够定位这一周）
     assert monday.strftime("%m-%d") not in text
     assert date.today().strftime("%Y-%m-%d") not in text
 
 
-def test_long_line_wraps_with_hanging_indent():
-    """超长一行的续行必须缩进到客户名下方：纯文本不预折行就会顶格，看着像另起一条记录。"""
+def test_long_entry_keeps_one_line_per_customer():
+    """超长一条也只占一行：不再按列硬折。
+
+    用户 2026-12-06 反馈：按 112 列预折后，尾部剩下「LockSrc=31；」「IO重新初始化后正常；」
+    这种极短残行，看着像又开了一条记录。现在一条记录就是一行，折行交给渲染器（草稿箱是
+    Markdown 渲染，列表项的续行自动悬挂缩进）。
+    """
     from app.services import weekly_digest as wd
 
     monday = date(2026, 11, 30)
@@ -218,19 +224,53 @@ def test_long_line_wraps_with_hanging_indent():
     text, _ = wd.render(days, entries)
     lines = text.splitlines()
 
-    # 没有一行超出折行宽度（否则会被查看器再折一次，续行又顶格）
-    assert max(wd._cols(ln) for ln in lines) <= wd._WRAP_COLS
-    # 折行确实发生了：该日至少 3 段续行
-    cont = [ln for ln in lines if ln.startswith(wd._INDENT)]
-    assert len(cont) >= 3
-    # 续行缩进宽度与「周一：」相同 → 压在客户名下面
-    assert wd._cols(wd._INDENT) == wd._cols("周一：")
-    # 除标题/日期行/页脚外，每一行都得带日期或缩进，不能顶格
-    for ln in lines[1:-1]:
-        if not ln:  # 段落之间的空行
-            continue
-        assert ln.startswith(("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-                             + (wd._INDENT,))
+    # 两个客户 → 两个列表项，长度不限（短的那条也照样单独一行）
+    items = [ln for ln in lines if ln.startswith(wd._BULLET)]
+    assert len(items) == 2
+    assert all(ln.endswith("；") for ln in items)
+    # 问题描述与处理结果留在同一条里，不会被切成两行的「半条记录」
+    assert all("问题描述：" in ln and "处理结果：" in ln for ln in items)
+    # 没有任何续行（顶格的和全角缩进的都不该出现）
+    assert not any(ln.startswith(("　", " ")) for ln in lines if ln)
+
+
+def test_client_digest_fallback_format():
+    """按客户汇总：`1、客户：问题（处理）；问题（处理）。`，客户按本周首次出现排序。
+
+    LLM 不可用时用规则版兜底（不编造，只压缩原文），格式必须一致。
+    """
+    from app.services import weekly_digest as wd
+
+    monday = date(2026, 11, 30)
+    entries = [
+        {"day": monday, "customer": "易高", "problem": "报警A3", "handling": "换风扇后正常"},
+        {"day": monday, "customer": "聚康", "problem": "打印不圆", "handling": "适配惯量比"},
+        {"day": monday, "customer": "易高", "problem": "回零异常", "handling": "改回零方式后正常"},
+    ]
+    order = wd.customer_order(entries)
+    assert order == ["易高", "聚康"]
+    assert wd._fallback_rows(entries, order) == [
+        "1、易高：报警A3（换风扇后正常）；回零异常（改回零方式后正常）。",
+        "2、聚康：打印不圆（适配惯量比）。",
+    ]
+
+
+def test_render_appends_client_digest_after_stats():
+    """汇总段接在「—— 共 N 条」之后；整周没记录时整段不出现。"""
+    from app.services import weekly_digest as wd
+
+    monday = date(2026, 11, 30)
+    days = [monday + timedelta(days=i) for i in range(7)]
+    entries = [
+        {"day": monday, "weekday": "周一", "customer": "易高", "project": "p",
+         "problem": "报警A3", "handling": "换风扇后正常", "path": "a.md"},
+    ]
+    text, _ = wd.render(days, entries, "按客户汇总\n\n1、易高：报警A3（换风扇后正常）。")
+    assert text.index("—— 共") < text.index("按客户汇总")
+    assert text.rstrip().endswith("1、易高：报警A3（换风扇后正常）。")
+
+    empty, _ = wd.render(days, [])
+    assert "按客户汇总" not in empty
 
 
 def test_digest_writes_txt_into_drafts(client):

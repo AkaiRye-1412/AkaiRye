@@ -1,4 +1,4 @@
-"""本周整理：把本周（周一~周日）售后笔记里的「日期小节」按天汇总成一份纯文本。
+"""本周整理：把本周（周一~周日）售后笔记里的「日期小节」按天汇总成一份整理稿。
 
 口径（2026-12-04 与用户确认）：
 - 时间窗固定为**本周一到本周日**，未来几天照样输出一行「无记录」，方便一眼看到
@@ -12,12 +12,24 @@
 - 问题描述取小节里的「现象」，处理结果取「处理」+「结果」（两段都缺时才退回「排查」，
   免得整行变成「未记录」而实际已经查过）；
 - 图片（`![](...)`）一律剥掉，只保留文字。
+
+排版（2026-12-06 用户反馈后重做）：
+- 以前按 112 列**硬折行** + 补全角缩进，结果尾部必然剩下极短的残行（`LockSrc=31；`
+  「IO重新初始化后正常；」），看着像又开了一条记录；而且宽度写死进文本，面板一窄就
+  二次折行，一宽就白白断句。
+- 现在**不预折**：一条记录就是一行（`- 客户，问题描述：…，处理结果：…；`），折行交给
+  渲染器。草稿箱是 Markdown 渲染，列表项的续行自带悬挂缩进，压在本条正文下面，跟下一条
+  的圆点区分得很清楚。复制成纯文本时 `- ` 退化成行首标记，仍然能看出是一组。
+
+按客户汇总（2026-12-06 用户要求，附在正文末尾）：
+- 格式固定为 `1、客户：问题（处理）；问题（处理）。`，一个客户一行，按本周首次出现排序；
+- 内容要**归纳**而不是照抄：问题带型号/报警码，处理写「做了什么 + 结果」——交给 LLM 压缩；
+- LLM 未配置或调用失败时退回规则版（原文压缩，不编造），保证这段永远有输出。
 """
 
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
@@ -53,53 +65,33 @@ _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _LIMIT_PROBLEM = 160
 _LIMIT_HANDLING = 220
 
-# 每行最大显示宽度（半角列）。纯文本没有「悬挂缩进」，折行位置由查看器按容器宽度决定：
-# 不预折就会顶格回到第一列，看起来像另起一条记录。按 112 列（约 56 个汉字）预折，
-# 常见面板宽度下都不会再被二次折行；想更宽/更窄只改这一个数。
-_WRAP_COLS = 112
-# 续行缩进：与「周二：」等宽（3 个全角 = 6 列），折下来的部分正好压在客户名下面
-_INDENT = "　" * 3
-_BREAK_AFTER = "；;，,、。"
+# 一条记录 = 一个列表项：折行交给渲染器，续行由列表的悬挂缩进压在正文下面。
+# 别再按列硬折——短残行会被读成「又一条记录」（见模块 docstring）。
+_BULLET = "- "
 
+# 按客户汇总：标题行 + 交给模型的写作口径。格式由用户 2026-12-06 指定，
+# 改措辞前先看一眼样例：`1、易高：A3/55.1报警（轧带卡住风扇致A3报警，排查编码器接线与读头安装）；…。`
+_CLIENT_HEAD = "按客户汇总"
+_CLIENT_PROMPT = """你在帮售后工程师把一周的维修记录压成一张「按客户」的清单。
 
-def _cols(s: str) -> int:
-    """显示宽度：中文/全角算 2 列，其余算 1 列。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+输出要求（严格遵守）：
+- 一个客户一行，格式为：`序号、客户：事项；事项。`
+- 事项写成「问题（处理）」：
+  - 括号外是问题概括，6~16 字，尽量带上型号或报警码（如「A3/55.1报警」「411报警/DI分配故障」）；
+    同一台设备的多条同类报警可以并成一处写（「A3/55.1报警」），不要照抄整句现象描述；
+  - 括号内是处理与结果，10~30 字，写清做了什么、最后结果如何（如「重新初始化IO后正常」）；
+- 同一客户的多条记录用「；」连接；同一台设备同一个毛病不要拆成两条；
+- 只做压缩和归纳，不许编造记录里没有的信息；原文只有动作没写结果时，就只写动作；
+- 关键数值不能丢：参数号、设定值/实际值（如「LockSrc 设定 31、实际 32」）、报警码要原样保留；
+- 客户顺序严格按用户消息里给出的顺序，不增不减；
+- 纯文本：不要标题、不要 Markdown 记号（`-`、`**`、`#`）、不要任何解释，每行以「。」结尾。
 
+两个密度示例（照这个压缩力度写，内容别照抄）：
+- 问题「X轴驱动器显示A3；Y轴驱动器报警55.1」+ 处理「轧带卡住了风扇导致A3报警；让其客户检查编码器接线和读头安装等」
+  → `A3/55.1报警（轧带卡住风扇致A3报警，排查编码器接线与读头安装）`
+- 问题「电机到位抖动」+ 处理「从新调试PID参数」
+  → `电机到位抖动（重新调试PID参数）`"""
 
-def _wrap_line(line: str, width: int = _WRAP_COLS, indent: str = _INDENT) -> list[str]:
-    """按显示宽度折行，续行前补 indent，使折下来的文字与客户名左对齐。
-
-    优先在「；，、」后断开（断在标点处读起来不断句），找不到合适断点才硬切。
-    """
-    indent_w = _cols(indent)
-    out: list[str] = []
-    # 只去 ASCII 空白：str.strip() 会把 U+3000（全角空格缩进）也吃掉，行首缩进就没了
-    rest = line.strip(" \t\r\n")
-    first = True
-    while rest:
-        avail = width if first else width - indent_w
-        acc = 0
-        cut = len(rest)
-        last_break = 0
-        for i, ch in enumerate(rest):
-            w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-            if acc + w > avail:
-                cut = i
-                break
-            acc += w
-            if ch in _BREAK_AFTER:
-                last_break = i + 1
-        # 标点断点太靠前会把一行切得很碎，那种情况直接按宽度硬切
-        if cut < len(rest) and last_break and _cols(rest[:last_break]) >= avail * 0.55:
-            cut = last_break
-        chunk = rest[:cut].strip(" \t\r\n")
-        rest = rest[cut:].strip(" \t\r\n")
-        if not chunk:  # 兜底：切出空串会死循环
-            break
-        out.append(chunk if first else indent + chunk)
-        first = False
-    return out or [line.strip(" \t\r\n")]
 
 
 def _clean(text: str, limit: int) -> str:
@@ -275,8 +267,148 @@ def collect(conn: Connection, today: date) -> tuple[list[date], list[dict]]:
     return days, entries
 
 
-def render(days: list[date], entries: list[dict]) -> tuple[str, dict]:
-    """渲染成 txt 正文；返回 (文本, 统计)。"""
+def customer_order(entries: list[dict]) -> list[str]:
+    """客户顺序 = 本周首次出现的先后（entries 已按天、客户排好），去重保序。
+
+    用户样例就是这个顺序（易高 周二最先，其次炬光、聚康…），不是按条数排。
+    """
+    seen: list[str] = []
+    for e in entries:
+        c = e["customer"]
+        if c not in seen:
+            seen.append(c)
+    return seen
+
+
+def _strip_tail(text: str) -> str:
+    """去掉结尾的「；/，/。」：拼进「问题（处理）」时不能自带句末标点。"""
+    return (text or "").strip().rstrip("；;，,。. ")
+
+
+def _fallback_rows(entries: list[dict], order: list[str]) -> list[str]:
+    """LLM 不可用时的兜底：原文压缩成同样的「N、客户：问题（处理）；…。」，不编造。"""
+    rows: list[str] = []
+    for i, c in enumerate(order, 1):
+        parts = [
+            f"{_strip_tail(e['problem'])}（{_strip_tail(e['handling'])}）"
+            for e in entries
+            if e["customer"] == c
+        ]
+        rows.append(f"{i}、{c}：{'；'.join(parts)}。")
+    return rows
+
+
+def _tidy_rows(raw: str, order: list[str], entries: list[dict]) -> list[str]:
+    """把模型输出对齐到既定格式与客户顺序。
+
+    - 清掉可能带上的 Markdown 记号、行首自带编号；
+    - 只认 order 里的客户（模型自造的一律丢掉）；
+    - 每个客户取第一次出现的行，漏掉的用规则版补，最后按 order 重排编号。
+    """
+    body: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        s = re.sub(r"^[-*+•·]\s*", "", s)
+        s = re.sub(r"^\d+\s*[、.．)）]\s*", "", s)
+        s = s.replace("**", "").replace("__", "").lstrip("# ").strip()
+        if "：" not in s:
+            continue
+        name, content = s.split("：", 1)
+        name = name.strip()
+        if name not in order or name in body:
+            continue
+        body[name] = content.strip()
+
+    rows: list[str] = []
+    for c in order:
+        if c in body and body[c]:
+            content = body[c]
+        else:
+            fb = _fallback_rows([e for e in entries if e["customer"] == c], [c])
+            content = fb[0].split("：", 1)[1] if fb else ""
+        if not content:
+            continue
+        if not content.endswith("。"):
+            content = _strip_tail(content) + "。"
+        rows.append((c, content))
+    return [f"{i}、{c}：{content}" for i, (c, content) in enumerate(rows, 1)]
+
+
+def summarize_by_customer(
+    conn: Connection, entries: list[dict], *, use_llm: bool = True
+) -> str:
+    """按客户归纳一段（含「按客户汇总」标题）；没有记录时返回空串。
+
+    LLM 失败一律退回规则版：这段是对外发的，宁可少些润色也不能整段消失。
+    """
+    if not entries:
+        return ""
+    order = customer_order(entries)
+    rows: list[str] = []
+    if use_llm:
+        try:
+            rows = _tidy_rows(_llm_summary(conn, entries, order), order, entries)
+        except Exception:  # 网络/额度/返回格式：都退回规则版
+            rows = []
+    if not rows:
+        rows = _fallback_rows(entries, order)
+    return "\n".join([_CLIENT_HEAD, "", *rows])
+
+
+def _llm_summary(conn: Connection, entries: list[dict], order: list[str]) -> str:
+    """让模型按客户归纳；配置缺失直接抛，交给上游兜底。"""
+    from app.services import config_service
+
+    cfg = config_service.get_raw(conn, "llm")
+    if not cfg.get("base_url") or not cfg.get("model"):
+        raise RuntimeError("llm_not_configured")
+
+    lines = [f"客户顺序：{'、'.join(order)}", ""]
+    for c in order:
+        lines.append(f"【{c}】")
+        for i, e in enumerate((x for x in entries if x["customer"] == c), 1):
+            lines.append(f"{i}. 问题：{e['problem']}")
+            lines.append(f"   处理：{e['handling']}")
+        lines.append("")
+
+    from openai import OpenAI
+
+    client = OpenAI(
+        base_url=cfg["base_url"],
+        api_key=cfg.get("api_key") or "sk-empty",
+        timeout=25,
+    )
+    # 思考必须显式关掉：deepseek-v4.1-flash 开着思考时，这一小段要吐几十秒思维链
+    # （实测 78s，关掉后 3s）。口径同 rag_service._llm_stream，非思考模型不认该字段就退回。
+    kwargs = dict(
+        model=cfg["model"],
+        messages=[
+            {"role": "system", "content": _CLIENT_PROMPT},
+            {"role": "user", "content": "\n".join(lines).strip()},
+        ],
+        temperature=0.3,
+    )
+    if cfg.get("thinking") is not True:
+        try:
+            resp = client.chat.completions.create(
+                **kwargs, extra_body={"thinking": {"type": "disabled"}}
+            )
+        except Exception:  # noqa: BLE001 —— 网关不认 thinking 开关时按默认方式再发一次
+            resp = client.chat.completions.create(**kwargs)
+    else:
+        resp = client.chat.completions.create(**kwargs)
+    return (resp.choices[0].message.content or "") if resp.choices else ""
+
+
+def render(
+    days: list[date], entries: list[dict], client_digest: str = ""
+) -> tuple[str, dict]:
+    """渲染成 txt 正文；返回 (文本, 统计)。
+
+    `client_digest` 是已算好的「按客户汇总」段，非空就接在统计行下面。
+    """
     by_day: dict[date, list[dict]] = defaultdict(list)
     for e in entries:
         by_day[e["day"]].append(e)
@@ -291,21 +423,20 @@ def render(days: list[date], entries: list[dict]) -> tuple[str, dict]:
         if not items:
             blocks.append(f"{label}：无记录")
             continue
-        # 一天多客户时「周二：」只写一次，后续客户缩进对齐到客户名下面（「周二：」占 3 个全角位）。
-        # 全部塞一行会超长换行，看起来还是一坨，所以每个客户各占一行、只省掉重复的日期字样。
-        indent = _INDENT
-        lines: list[str] = []
-        for i, e in enumerate(items):
-            prefix = (label + "：") if i == 0 else indent
-            raw = (
-                f"{prefix}{e['customer']}，问题描述：{e['problem']}，"
+        # 一天多客户时「周二：」只写一次当小标题，客户各占一个列表项：
+        # 列表项的续行会自动悬挂缩进，不会跟下一条的圆点混在一起（见模块 docstring）。
+        lines: list[str] = [f"{label}："]
+        for e in items:
+            lines.append(
+                f"{_BULLET}{e['customer']}，问题描述：{e['problem']}，"
                 f"处理结果：{e['handling']}；"
             )
-            lines.extend(_wrap_line(raw))  # 折行后的续行也缩进到客户名，不会顶格
         blocks.append("\n".join(lines))
 
     customers = {e["customer"] for e in entries}
     blocks.append(f"—— 共 {len(entries)} 条记录 · {len(customers)} 位客户")
+    if client_digest.strip():  # 按客户汇总接在最下面，空表（整周没记录）时不出现
+        blocks.append(client_digest.strip())
     return "\n\n".join(blocks) + "\n", {
         "count": len(entries),
         "customers": sorted(customers),
@@ -313,7 +444,10 @@ def render(days: list[date], entries: list[dict]) -> tuple[str, dict]:
     }
 
 
-def build(conn: Connection, today: date | None = None) -> tuple[str, dict]:
-    """供 API 调用：扫描 + 渲染一步到位。"""
+def build(
+    conn: Connection, today: date | None = None, *, use_llm: bool = True
+) -> tuple[str, dict]:
+    """供 API 调用：扫描 + 渲染 + 按客户汇总一步到位。"""
     days, entries = collect(conn, today or date.today())
-    return render(days, entries)
+    digest = summarize_by_customer(conn, entries, use_llm=use_llm)
+    return render(days, entries, digest)
