@@ -34,6 +34,7 @@ backend/c.json
 # .workbuddy 是 AI 开发过程目录：tmp 下有调试脚本和 78MB 浏览器 profile，
 # memory 是开发日志（含本机绝对路径）。只保留目录本身，内容不入库。
 .workbuddy/tmp/
+.workbuddy/tmp_ocr/
 .workbuddy/memory/
 .workbuddy/*.json
 
