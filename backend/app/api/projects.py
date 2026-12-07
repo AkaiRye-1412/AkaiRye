@@ -18,7 +18,7 @@ def list_projects(
     conn: Connection = Depends(get_db),
 ) -> list[dict]:
     """项目列表：由 note_file 聚合（customer + project_name 一组 = 一个项目）。"""
-    vault.rescan_all(conn)
+    vault.rescan_all(conn, throttle=True)
     sql = "SELECT * FROM note_file WHERE project_name IS NOT NULL AND project_name != ''"
     params: list = []
     if status:

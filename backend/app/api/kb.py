@@ -151,7 +151,7 @@ def kb_notes(
     conn: Connection = Depends(get_db),
 ) -> list[dict]:
     """索引状态总览：全部笔记 + 块数统计；失败可见可重试。"""
-    vault.rescan_all(conn)
+    vault.rescan_all(conn, throttle=True)
     sql = (
         "SELECT n.path, n.customer, n.project_name, n.head_ok, n.indexed_status, n.last_error,"
         " n.note_title, n.summary, n.updated_date,"

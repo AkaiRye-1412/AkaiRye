@@ -347,7 +347,7 @@ def list_batches(conn, limit: int = 20) -> list[dict]:
 
 def summary(conn) -> dict:
     """页面头部数字：总数 / 待整理数 / 已知客户（补全时给 datalist）。"""
-    vault.rescan_all(conn)
+    vault.rescan_all(conn, throttle=True)
     rows = conn.execute("SELECT path FROM note_file").fetchall()
     local = [r for r in rows if not Path(r["path"]).is_absolute()]
     last = conn.execute(

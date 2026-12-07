@@ -28,6 +28,10 @@
   --green-ink: #08783f;
   --green-soft: #e8f7ee;
   --green-line: #c8ecd7;
+  /* 图表专用「完结」绿：--green(#0ca30c) 是纯正的状态绿，做成 10px 横条时饱和度过高、
+     和 --blue(#2a78d6) 摆在一起像红绿灯；这里取同饱和度的翡翠绿（略偏冷、L 低一档），
+     既和蓝色同一视觉重量，又能靠明度差在灰度/色弱下区分。状态点仍统一用 --green。 */
+  --seg-closed: #22a46a;
   --amber: #fab219;
   --amber-ink: #8a5a00;
   --amber-soft: #fff5dc;
@@ -138,6 +142,7 @@
   --green-ink: #63d186;
   --green-soft: rgba(53, 180, 92, 0.16);
   --green-line: rgba(53, 180, 92, 0.34);
+  --seg-closed: #3fbf85; /* 深色底上同色相提亮，避免横条发灰 */
   --amber: #dfa02f;
   --amber-ink: #e9bf6a;
   --amber-soft: rgba(223, 160, 47, 0.16);

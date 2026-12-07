@@ -15,6 +15,7 @@ import hashlib
 import re
 import shutil
 import threading
+import time
 from datetime import date
 from pathlib import Path
 
@@ -45,6 +46,18 @@ class PathOutsideRoot(PermissionError):
 
 # 防抖窗口（FR-RAG-03 同源约定 8s；watchdog 场景同样 8s 防抖）
 DEBOUNCE_SECONDS = 8.0
+
+# 读接口「兜底全量重扫」的节流窗口。
+# note_file 的新鲜度主要由 watchdog 保证（防抖 8s + hash 去重，见 1246 行起），接口里的
+# rescan_all 只是兜底：外部编辑器用 rename 覆盖、网络盘丢事件、监听器挂了这些边缘情况。
+# 但每来一个请求就 rglob 整个笔记库的代价是 100~300ms（48 篇实测），首页一次并发 4 个接口
+# 还会同时扫 4 遍、互相抢 SQLite 写锁（冷态实测 0.93s）——这才是切页时的主要延迟来源。
+# 所以读路径传 throttle=True：2 秒内复用上一次结果，并用单飞锁保证并发请求只扫一次。
+# 写路径（索引、单篇重建索引、笔记保存）不传，保持「立刻可见」的原语义。
+RESCAN_TTL_SECONDS = 2.0
+_rescan_lock = threading.RLock()
+_rescan_at = 0.0
+_rescan_count = 0
 
 
 # ---- frontmatter 解析 / 序列化 -------------------------------------------
@@ -595,12 +608,32 @@ def scan_file(conn, abs_path: Path, rel_path: str, now_iso: str, source: str = "
     return row
 
 
-def rescan_all(conn) -> int:
+def rescan_all(conn, *, throttle: bool = False) -> int:
     """全量重扫 notes 目录 + 外部白名单目录 → note_file（NFR-DATA-01）。返回笔记数。
 
     note_file.path 主键：notes_dir 内为相对路径；外部白名单目录内为绝对 posix 路径
     （2026-11-26 扩展，售后看板/列表按 is_absolute 过滤，互不污染）。
+
+    throttle=True（读路径用）：RESCAN_TTL_SECONDS 内直接复用上次结果，且并发请求单飞
+    ——只有一个线程真扫，其余等它扫完直接拿结果（见文件头 RESCAN_TTL_SECONDS 注释）。
+    写路径（索引、单篇重建、保存后需要立刻读到行）保持默认 throttle=False。
     """
+    global _rescan_at, _rescan_count
+
+    if throttle and time.monotonic() - _rescan_at < RESCAN_TTL_SECONDS:
+        return _rescan_count
+    with _rescan_lock:
+        # 拿到锁再判一次：等锁期间别的线程可能刚扫完
+        if throttle and time.monotonic() - _rescan_at < RESCAN_TTL_SECONDS:
+            return _rescan_count
+        count = _scan_into_db(conn)
+        _rescan_at = time.monotonic()
+        _rescan_count = count
+    return count
+
+
+def _scan_into_db(conn) -> int:
+    """真正的全量扫描（rescan_all 的无节流内核）。"""
     from datetime import datetime, timezone
 
     primary = notes_dir(conn)

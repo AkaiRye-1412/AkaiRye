@@ -30,7 +30,7 @@ def list_memos(
     不建 note_file 行；这里再挡两道（路径里的 草稿箱/ + 实际草稿目录判定），
     避免历史残留行混进个人笔记列表。
     """
-    vault.rescan_all(conn)
+    vault.rescan_all(conn, throttle=True)
     sql = "SELECT * FROM note_file WHERE note_type = 'memo' AND path NOT LIKE ?"
     params: list = [f"%/{vault.DRAFT_DIR_NAME}/%"]
     if keyword:

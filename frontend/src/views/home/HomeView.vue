@@ -283,11 +283,24 @@ const groupedProjects = computed(() => {
 
 /** 客户分布横条：以最大记录数归一化（原型 Charts.clients 口径）。
  *  用 customer_all（全量）而不是 Top N——只取前 5 时，新建的小客户会被同数量的老客户挤掉，
- *  表现为「加了客户但分布里没有」。旧后端没有该字段时回退 customer_top。 */
+ *  表现为「加了客户但分布里没有」。旧后端没有该字段时回退 customer_top。
+ *
+ *  横条按「完结 / 未结」拆两段：完结（绿）在前、未结（蓝）在后。
+ *  后端只给 open（status==='active' 的条数），完结 = 已归档 = 总数 − 未结，直接派生，
+ *  不改统计接口（顶部「已归档」指标卡同口径）。 */
 const customerRows = computed(() => {
   const list = summary.value?.customer_all ?? summary.value?.customer_top ?? []
   const max = Math.max(1, ...list.map((x) => x.total))
-  return list.map((x) => ({ ...x, pct: Math.max(4, Math.round((x.total / max) * 100)) }))
+  return list.map((x) => {
+    const closed = Math.max(0, x.total - x.open)
+    return {
+      ...x,
+      closed,
+      pct: Math.max(4, Math.round((x.total / max) * 100)),
+      // 绿段占「整条」的比例（0-1）：整条宽度只代表总数，绿段按完结占比切分
+      closedRatio: x.total > 0 ? closed / x.total : 0,
+    }
+  })
 })
 
 function toggleGroup(customer: string) {
@@ -575,7 +588,13 @@ onBeforeUnmount(() => {
           <div class="chart-card">
             <div class="chart-head">
               <div>
-                <h3>客户分布</h3>
+                <h3>
+                  客户分布
+                  <span class="hbar-legend">
+                    <span class="lg-item"><i class="lg-dot closed" />完结</span>
+                    <span class="lg-item"><i class="lg-dot open" />未结</span>
+                  </span>
+                </h3>
                 <span>
                   按记录数 · 共 {{ customerRows.length }} 个客户<template v-if="customerRows.length > 5"> · 列表可滚动</template>
                 </span>
@@ -590,7 +609,15 @@ onBeforeUnmount(() => {
               >
                 <span class="hbar-name">{{ c.customer }}</span>
                 <span class="hbar-track">
-                  <span class="hbar-fill" :style="{ width: c.pct + '%' }">
+                  <span class="hbar-bar" :style="{ width: c.pct + '%' }">
+                    <!-- 完结（绿）在前：宽度按「完结 / 总数」切分，缺口由蓝色未结段补满 -->
+                    <span
+                      v-if="c.closed"
+                      class="hbar-seg closed"
+                      :class="{ 'seg-end': !c.open }"
+                      :style="{ flexBasis: c.closedRatio * 100 + '%' }"
+                    />
+                    <span v-if="c.open" class="hbar-seg open" />
                     <span class="hbar-value">{{ c.total }}</span>
                   </span>
                 </span>
@@ -970,7 +997,7 @@ onBeforeUnmount(() => {
   position: relative;
 }
 .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-.chart-head h3 { font-size: 13px; font-weight: 650; color: var(--ink); margin: 0 0 1px; }
+.chart-head h3 { font-size: 13px; font-weight: 650; color: var(--ink); margin: 0 0 1px; display: flex; align-items: center; }
 .chart-head span { font-size: 11.5px; color: var(--ink-2); }
 .trend-box { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .trend-wrap { width: 100%; height: 100%; min-height: 96px; margin-top: 2px; }
@@ -1005,13 +1032,28 @@ onBeforeUnmount(() => {
   background: linear-gradient(var(--surface), var(--surface)) center/100% 1px no-repeat;
   min-width: 0;
 }
-.hbar-fill {
+/* 横条本体：宽度 = 占最大客户的比例；内部再按「完结 / 未结」拆两段 */
+.hbar-bar {
   height: 10px;
-  background: var(--blue);
-  border-radius: 0 4px 4px 0;
+  display: flex;
+  align-items: stretch;
+  gap: 2px; /* 绿段与蓝段之间的缝，颜色切换本身不会糊成一段渐变 */
   min-width: 4px;
   position: relative;
   transition: width 0.4s ease;
+}
+/* 两段共用：高度撑满、最小 2px 保证 1/20 这类小比例也看得见 */
+.hbar-seg {
+  height: 100%;
+  min-width: 2px;
+  transition: flex-basis 0.4s ease;
+}
+.hbar-seg.closed { background: var(--seg-closed); }
+.hbar-seg.closed.seg-end { border-radius: 0 4px 4px 0; } /* 全部完结时由绿段收口 */
+.hbar-seg.open {
+  flex: 1 1 0; /* 吃掉绿段与 2px 缝之外的全部宽度，保证总和正好等于总数条 */
+  background: var(--blue);
+  border-radius: 0 4px 4px 0;
 }
 .hbar-value {
   position: absolute;
@@ -1025,6 +1067,29 @@ onBeforeUnmount(() => {
 }
 /* 「N 未结」与条尾数字同属计数层级，用同一档中间灰——比客户名浅、又不像 muted 那样发虚 */
 .hbar-open { font-size: 10.5px; color: var(--ink-3); font-weight: 500; text-align: right; white-space: nowrap; }
+
+/* 图例：拆段后光靠颜色分不清哪段是完结，挂在标题右侧（与 h3 同一行）。
+   .chart-head span 的 11.5px / ink-2 会命中这里，所以选择器带上 .chart-head 提高权重 */
+.chart-head .hbar-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 10px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.hbar-legend .lg-item { display: inline-flex; align-items: center; gap: 3px; }
+.hbar-legend .lg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex: none;
+  display: inline-block;
+}
+.hbar-legend .lg-dot.closed { background: var(--seg-closed); }
+.hbar-legend .lg-dot.open { background: var(--blue); }
 
 /* 英中翻译（替代时效提醒） */
 .trans-block { margin: 2px 18px 16px; padding-top: 12px; border-top: 1px solid var(--line-soft); }

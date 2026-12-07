@@ -21,6 +21,7 @@ const repos = ref<GitRepo[]>([])
 const hiddenRepos = ref<GitRepo[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
+const syncing = ref(false)
 const showHidden = ref(true)
 const loadError = ref('')
 const roots = ref<string[]>([])
@@ -35,8 +36,8 @@ const pinCount = computed(() => repos.value.filter((r) => r.display === 'pin').l
 
 /* ---------------- 数据加载 ---------------- */
 
-async function load() {
-  loading.value = true
+async function load(silent = false) {
+  if (!silent) loading.value = true
   loadError.value = ''
   try {
     const [list, hidden] = await Promise.all([
@@ -48,7 +49,7 @@ async function load() {
   } catch (e) {
     loadError.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -58,12 +59,29 @@ async function refresh() {
   try {
     const r = await reposApi.refresh()
     roots.value = r.roots
-    await load()
+    await load(true)
     ui.toast('success', `已刷新，发现 ${r.total} 个仓库`)
   } catch (e) {
     ui.toast('error', `刷新失败：${(e as Error).message}`)
   } finally {
     refreshing.value = false
+  }
+}
+
+/* 静默同步：重跑一次 git status 再拉列表，不弹 toast、不闪骨架屏。
+   为什么需要它：后端的 watchdog 只监听 .git 内部的 HEAD/index/refs，**工作区里的源码改动
+   （改 .vue/.css 但没 add/commit）根本不产生事件**，所以 `repo.changed` 不会触发——不主动同步的话，
+   卡片会一直停在进页面那一刻的「工作区 0」，用户会以为改动丢了。 */
+async function silentSync() {
+  if (refreshing.value || syncing.value) return
+  syncing.value = true
+  try {
+    await reposApi.refresh()
+    await load(true)
+  } catch {
+    // 静默失败：保留上一次数据，不打扰用户；手动「刷新」仍会 toast 报错
+  } finally {
+    syncing.value = false
   }
 }
 
@@ -210,17 +228,36 @@ function pushedTip(r: GitRepo): string {
   return behind > 0 ? `${base} · 远端还有 ${behind} 笔待拉取` : base
 }
 
+/* 轮询：只覆盖「工作区未提交改动」这个 watchdog 看不见的场景（见 silentSync 注释）。
+   标签页隐藏时跳过，回到前台立即补一次，避免后台空跑 git status。 */
+const SYNC_INTERVAL_MS = 60_000
+let syncTimer: ReturnType<typeof setInterval> | null = null
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void silentSync()
+}
+
 onMounted(() => {
-  void load()
-  // 代码有改动 → 后端 watchdog 自动刷新并推送 repo.changed → 前端自动重拉，无需手动点「刷新」
+  // 先等第一次渲染有数据（骨架屏），再静默同步——否则首屏会多等一次 git status
+  void load().then(() => silentSync())
+  // .git 内部变更（add/commit/push）→ 后端 watchdog 广播 repo.changed → 立即重拉
   offRepoChanged = eventsSocket.on('repo.changed', () => {
-    void load()
+    void load(true)
   })
+  syncTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') void silentSync()
+  }, SYNC_INTERVAL_MS)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 let offRepoChanged: (() => void) | null = null
 onBeforeUnmount(() => {
   offRepoChanged?.()
+  if (syncTimer !== null) {
+    clearInterval(syncTimer)
+    syncTimer = null
+  }
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 

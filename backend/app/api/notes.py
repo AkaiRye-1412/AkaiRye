@@ -48,7 +48,7 @@ def list_notes(
     且路径必须落在「售后笔记索引位置」（最多 3 个）的某个根内。
     外部知识库白名单目录的笔记不进此列表。
     """
-    vault.rescan_all(conn)
+    vault.rescan_all(conn, throttle=True)
 
     roots = vault.after_sales_roots(conn)
     sql = (
