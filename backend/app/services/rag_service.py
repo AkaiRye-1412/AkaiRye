@@ -35,6 +35,27 @@ FTS_FETCH = 50      # 每路候选过取量（先过取再过滤 scope，避免 
 VEC_FETCH = 50
 CMD_FETCH = 12      # 命令名精确匹配路：每个命令名最多补多少条候选
 CMD_WEIGHT = 1.8    # 命令路在 RRF 里的权重：词条命中要比 bigram 沾边更值钱
+# 客户名/项目名 → 整篇笔记（2026-12-08）。客户名只写在 note_file.customer 里，
+# 正文一次都不出现（实测「易高-玻璃切割.md」9 个块，含「易高」的 0 个），
+# 按正文检索必然 0 命中，于是「易高」被送出去联网、答成德国 ELGO 编码器。
+# 权重与命令路同档：命中客户名等于「这一整篇就是答案」，不是沾边。
+NOTE_NAME_FETCH = 14   # 单次最多取多少块（一篇笔记通常 6~12 块）
+NOTE_NAME_WEIGHT = 1.8
+# 命中客户名时「整篇给全」（2026-12-08）：「安图生物 有哪些记录」这类问法是要清单，
+# 实测两篇 16 块合计才 2882 字，按 14//2=7 块截断反而丢掉「方案对比」后半和「后续」。
+# 用字数兜底而不是放开块数：超长笔记仍会被截到 NOTE_NAME_WHOLE_CHARS。
+NOTE_NAME_WHOLE_CHARS = 6000
+NOTE_NAME_KEEP = 24    # 名额上限：命中笔记整篇进来后，`_select_with_notes` 不再按 14 块截
+# 笔记小节路（2026-12-08）：手册有目录索引（章节 → 页码范围），笔记没有——
+# 2005 个笔记块全带 title_path（`20260825 / 现象 / 客户的追焦程序：`），却被
+# catalog 与 toc_index 双双排除（manual_id 为 NULL + 标题无编号）。后果是「按小节名问」
+# 只能靠字面命中原文字：问「问题描述」，而这篇的表头叫「现象」→ 0 命中 → 联网搜网页。
+# 这一路把「当前笔记 / 当前项目」范围内的标题层级当目录用，命中就把整节块取出来。
+# 权重高于整篇笔记（1.8）：小节命中是结构证据，比「问到了客户名」更精确。
+NOTE_SECTION_WEIGHT = 2.0
+NOTE_SECTION_MAX = 2       # 最多认两节：再多就不是「问某一节」了
+NOTE_SECTION_NOTES = 6     # 参与建目录的笔记篇数上限（只防御，正常项目 1~2 篇）
+NOTE_SECTION_MAX_CHARS = 20  # 节名过长（整句小标题）不参与匹配，避免误命中
 # 目录映射路（LLM 从手册目录里挑章节）：按功能语义定位，对「位置触发 / 飞拍」这类
 # 没有稳定中英对照的黑话最有效。权重略低于命令路——它是推测，选错会引噪声，
 # 所以只求把目标章节送进候选池，最终去留交给精排。
@@ -56,6 +77,20 @@ WEAK_HIT_RERANK = 0.5
 # 而真缺内容时分数会掉到另一档：「ACS 编码器电池怎么更换」0.004、「直线电机温升」0.101。
 # 取 0.22 落在两档之间；样本只有 7 条，后续有评估集再调。
 TOPICAL_WEAK_RERANK = 0.22
+
+# reranker 关掉时的弱命中判据（2026-12-07 实测标定）。
+# 起因：以前 `_weak_hit` 头一行就 `not result["reranked"] → False`，等于把「弱命中」这一档
+# 完全绑在 reranker 上。库外问题（「郑州美食推荐」这类，focus 为空、术语表也没有对应组）
+# 前几档判据全不成立，唯一的出口就是这个弱命中闸——reranker 一关，联网就再也触发不了，
+# 模型只能拿一堆编程笔记硬答「知识库中未找到」。
+# 没有精排分时改用「向量余弦 + 问题实词覆盖率」双闸：
+#   分数闸 0.42：库外问题 top 余弦实测 0.3616（22 条 C#/Markdown 笔记），
+#                库内真命中 0.4882（「本地部署千问模型怎么配置」）。
+#   覆盖闸 0.34：库外问题时问题实词（含 2-gram）在片段里基本不出现，覆盖率 <0.1。
+# 两闸同时成立才判弱：宁可漏判（少一次联网），也不要误判把库内问答赶去搜网页。
+VECTOR_WEAK_SIM = 0.42
+WEAK_COVER_RATIO = 0.34
+
 DEFAULT_TOP_K = 8   # 进 prompt 的片段数（FR-RAG-22 Top-K 展示同源）
 
 # 跨产品覆盖（多手册问答）：同一功能在不同产品手册里名称/写法不同（ACSPL 的 JOG、
@@ -631,15 +666,32 @@ _QUESTION_WORD_RE = re.compile(r"怎么|怎样|如何|为什么|为何|什么|�
 _QUALIFIER_MAX = 8
 
 
+# 第三类省略式追问：极短指代句（2026-12-08）。「聚康」答完接着问「有什么问题」，去疑问词
+# 后只剩「问题」两个字，本身立不住主题；以前这里直接 return False，检索只拿这四个字去搜，
+# 命中「19.1 常见问题列表」「ACS 连接第三方驱动器的问题汇总」，答成与聚康完全无关的内容。
+# 判据：含疑问词 + 去疑问词/虚词后残余 ≤2 字。残余 3 字以上仍按新问题处理
+# （「换相怎么调」→「换相调」3 字，不能把上一轮的 ACS 回零拖进来）。
+_FILLER_RE = re.compile(r"有|的|了|呢|吗|啊|呀|吧|这|那|个|些|还|也|都|是|在|会|能|要|该|给|把|它|其|就|再|又")
+
+
+def _ellipsis_residue(question: str) -> str:
+    """极短追问留下的残余词：去掉品牌词、疑问词、虚词与标点。"""
+    text = branding.strip_brand_names(question or "")
+    text = _QUESTION_WORD_RE.sub(" ", text)
+    text = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", text)
+    return _FILLER_RE.sub("", "".join(text.split()))
+
+
 def _needs_history_topic(question: str) -> bool:
-    """这轮问句是否要拼上上一轮主题再检索（纯省略句 / 带限定词的追问）。"""
+    """这轮问句是否要拼上上一轮主题再检索（纯省略句 / 带限定词的追问 / 极短指代追问）。"""
     if _is_topicless(question):
         return True
     text = question or ""
+    if _QUESTION_WORD_RE.search(text):
+        # 含疑问词的极短指代句：「有什么问题」「怎么处理」「为什么」。
+        return len(_ellipsis_residue(question)) <= 2
     if not _FOLLOWUP_RE.search(text):
         return False
-    if _QUESTION_WORD_RE.search(text):
-        return False   # 「换相怎么调」是新问题，不是追问上一轮
     return 1 <= len(_qualifier(question)) <= _QUALIFIER_MAX
 
 
@@ -723,8 +775,9 @@ def _diversify(ranked: list[dict], limit: int, per_doc: int = 6) -> list[dict]:
         key = _doc_key(c)
         # 目录命中的块不受单文档配额限制：它们本来就是「LLM 指向同一本手册的某一节」，
         # 按文档分摊时会被整段砍掉（实测全库范围问「位置触发」，m4 只分到 2 条，
-        # 选中的 PEG 三节一条都没进候选池）。
-        if used.get(key, 0) >= per_doc and not c.get("catalog_hit"):
+        # 选中的 PEG 三节一条都没进候选池）。客户名命中的笔记同理——那一篇就是要答的内容。
+        if used.get(key, 0) >= per_doc and not c.get("catalog_hit") \
+                and not c.get("note_title_hit"):
             continue
         out.append(c)
         used[key] = used.get(key, 0) + 1
@@ -770,6 +823,31 @@ def _catalog_first(ranked: list[dict], per_section: int = 2,
         return ranked
     ids = {c["id"] for c in head}
     return head + [c for c in ranked if c["id"] not in ids]
+
+
+def _select_with_notes(ranked: list[dict], keep: int, question: str = "",
+                       per_doc_cap: int = DOC_CAP) -> list[dict]:
+    """客户名/项目名命中的笔记优先占名额，其余块只做补充。
+
+    为什么不能只靠 RRF 权重（2026-12-08 实测）：笔记整篇 9 块作为一个通道进来，
+    每块的分数只有 1.8/(60+名次)≈0.029，而无关手册块靠 FTS+向量两路叠加能到 0.033，
+    于是「易高」在关精排时 10 个名额只进了 3 块笔记，剩下全是 STX 参数表、增益规划讲义
+    ——答案根本落不到笔记上。命中客户名时那整篇就是要答的内容，应该先占位，
+    再拿剩余名额给别的块做补充（通常 1~2 块足够）。
+    """
+    # 命中 ≤2 篇时 _note_rows 已整篇取全（最多两篇 × 单篇 3000 字），这里别再按 14 块截断，
+    # 否则「都罗列出来」永远差几块。
+    notes = [c for c in ranked if c.get("note_title_hit")][:NOTE_NAME_KEEP]
+    if not notes:
+        return _select_with_coverage(ranked, keep, question, per_doc_cap=per_doc_cap)
+    # 补充块要求有正文：小于 40 字的碎片（「1.16」这种目录残渣）只会占引用编号
+    rest = [c for c in ranked
+            if not c.get("note_title_hit") and len(c.get("content") or "") >= 40]
+    # 笔记本身块数够多时不再配补充块：实测「易高」整篇 9 块配上 2 条补充，
+    # 补进来的是 STX 参数表 p435 的 MTPST 字段，纯噪声（也白占引用编号）。
+    room = 0 if len(notes) >= 6 else max(2, keep - len(notes))
+    extra = _select_with_coverage(rest, room, question, per_doc_cap=per_doc_cap) if room else []
+    return notes + extra
 
 
 def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
@@ -846,7 +924,7 @@ def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
         # 目录命中的块不看分数闸：跨语言精排分整体偏低（中文问英文手册），
         # 用相对门槛去剪，会把「LLM 从目录里选中、精排也认可」的块一起剪掉
         # （实测「位置触发怎么配置」最佳分只有 0.23，门槛 0.10，最后只剩 1 条）。
-        if best_score > 0 and not c.get("catalog_hit") \
+        if best_score > 0 and not c.get("catalog_hit") and not c.get("note_title_hit") \
                 and float(c.get("rerank_score") or 0.0) < best_score * rel_floor:
             continue  # 只沾到边
         if not has_term(c):
@@ -869,7 +947,9 @@ def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
             key = _doc_key(c)
             # 目录映射命中的块豁免单文档配额：否则同一本手册里选中的第二个章节
             # 会被「一本文档最多 DOC_CAP 条」挡掉，前面那一路就白做了。
-            if used.get(key, 0) >= per_doc_cap and not c.get("catalog_hit"):
+            # 客户名命中的笔记同理：整篇 9 块只留 3 块就只剩报警描述、没有排查步骤。
+            if used.get(key, 0) >= per_doc_cap and not c.get("catalog_hit") \
+                    and not c.get("note_title_hit"):
                 continue
             if not has_term(c):
                 continue
@@ -880,7 +960,7 @@ def _select_with_coverage(ranked: list[dict], keep: int, question: str = "",
             floor = rel_floor
             if key == best_key and best_score >= _SAME_DOC_MIN:
                 floor = rel_floor * _SAME_DOC_RELAX
-            if best_score > 0 and not c.get("catalog_hit") \
+            if best_score > 0 and not c.get("catalog_hit") and not c.get("note_title_hit") \
                     and float(c.get("rerank_score") or 0.0) < best_score * floor:
                 continue  # 补位也不收弱相关块（目录命中的块除外，理由同上）
             picked.append(c)
@@ -934,6 +1014,201 @@ def _command_rows(conn, question: str, limit: int = CMD_FETCH) -> list[dict]:
             seen.add(d["id"])
             picked.append(d)
     return _enrich(conn, picked)
+
+
+def _note_rows(conn, question: str) -> tuple[list[dict], list[str]]:
+    """客户名/项目名命中笔记：把那一篇笔记的块整篇取出来。
+
+    为什么单开一路（2026-12-08 实测）：客户名是**元数据**，不在正文里。
+    `易高-玻璃切割.md` 的 customer=易高、project=玻璃切割，9 个块里含「易高」的 0 个
+    ——正文只写现象/配置/排查步骤。FTS 与向量都按正文搜，于是「易高」本地 0 命中、
+    被送去联网，答案变成德国 ELGO 编码器 + 英国 Elcometer + 易高家居三家并列。
+    聚康、炬光、中特微这些客户名同理。
+
+    返回 (块列表, 命中的笔记路径)。块上带 note_title_hit 标记，供配额/清噪/联网判定豁免。
+    """
+    q = (question or "").strip()
+    if len(q) < 2:
+        return [], []
+    try:
+        rows = conn.execute(
+            "SELECT path, customer, project_name FROM note_file"
+            " WHERE indexed_status='ready'").fetchall()
+    except sqlite3.OperationalError:
+        return [], []
+    hits: list[tuple[int, str]] = []
+    for r in rows:
+        customer = (r["customer"] or "").strip()
+        project = (r["project_name"] or "").strip()
+        # 客户名优先：问客户等于问「这家所有事」，项目名往往是更窄的一个话题。
+        # 双向匹配（2026-12-08）：原来只判 `customer in q`，要求全名出现，于是「安图」问不到
+        # `customer='安图生物'` 的两篇笔记 → 0 命中 → 被判证据过弱 → 联网成「郑州安图生物公司」。
+        # 反向**只允许前缀**（且 2 字起），不做任意子串：「长峰」→「长峰机电210」要通，
+        # 但「机电」这种中间片段不收，否则泛词会把整篇笔记吸进来并掐掉联网。
+        # 项目名**不加**反向：「怎么检测编码器」会被 `AIO检测`/`晶圆检测` 误吸，代价太大。
+        if len(customer) >= 2 and (
+                customer in q
+                or (len(q) >= 2 and q in customer and customer.startswith(q))):
+            hits.append((10 + len(customer), r["path"]))
+        elif len(project) >= 2 and project in q:
+            hits.append((5 + len(project), r["path"]))
+    if not hits:
+        return [], []
+    hits.sort(key=lambda x: -x[0])
+    picked: list[str] = []
+    for _, path in hits:
+        if path in picked:
+            continue
+        picked.append(path)
+        if len(picked) >= 2:   # 最多两篇：再多会把名额挤满，反而讲不清
+            break
+    # 整篇给全（2026-12-08）：命中 ≤2 篇时，问客户名就是在要「这家全部记录」的清单。
+    # 实测「安图生物」两篇 16 块合计 2882 字，按 14//2=7 块截断会丢掉「方案对比」后半
+    # 与「后续」。所以块数放开、改按**每篇字数**兜底（超长笔记仍会被截）。
+    whole = len(picked) <= 2
+    per = 40 if whole else max(4, NOTE_NAME_FETCH // len(picked))
+    per_chars = NOTE_NAME_WHOLE_CHARS // max(1, len(picked)) if whole else 0
+    out: list[dict] = []
+    for path in picked:
+        chunks = conn.execute(
+            "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type,"
+            " c.manual_id, c.page FROM chunk c"
+            " WHERE c.note_path=? AND c.status='ready' ORDER BY c.seq LIMIT ?",
+            (path, per)).fetchall()
+        used = 0
+        for r in chunks:
+            d = dict(r)
+            d["note_title_hit"] = True
+            out.append(d)
+            used += len(d.get("content") or "")
+            if per_chars and used >= per_chars:
+                break
+    return _enrich(conn, out), picked
+
+
+def _note_scope_paths(conn, scope: dict) -> list[str]:
+    """当前检索范围涉及哪些笔记（「当前笔记 / 当前项目」才有；手册范围与全库返回空）。"""
+    mode = scope.get("mode") or "all"
+    if mode not in ("current", "project"):
+        return []
+    if scope.get("manualId") is not None:
+        return []          # PDF 手册页：范围是那一本手册，没有笔记
+    note_path = scope.get("notePath")
+    if mode == "current" and note_path:
+        return [note_path]
+    customer = scope.get("customer")
+    project = scope.get("project")
+    if not ("customer" in scope or "project" in scope):
+        ctx = current_context()
+        customer, project = ctx.get("customer"), ctx.get("project")
+    cond, args = [], []
+    if customer:
+        cond.append("customer=?")
+        args.append(customer)
+    if project:
+        cond.append("project_name=?")
+        args.append(project)
+    if not cond:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT path FROM note_file WHERE indexed_status='ready'"
+            "  AND (" + " OR ".join(cond) + ")"
+            " ORDER BY coalesce(updated_date, '') DESC, path LIMIT ?",
+            (*args, NOTE_SECTION_NOTES)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [r["path"] for r in rows if r["path"]]
+
+
+def _section_match_score(question_norm: str, name: str) -> float:
+    """问题与节名的匹配度。只认三种硬关系，2-gram 部分重叠一律不收（误命中代价太高）。"""
+    n = re.sub(r"[\s\W_]+", "", name or "")
+    if not n or len(n) < 2 or len(n) > NOTE_SECTION_MAX_CHARS:
+        return 0.0
+    if not question_norm:
+        return 0.0
+    if n in question_norm:
+        return 2.0 + min(len(n), 6) / 10   # 「问题里有这个节名」：最硬
+    if len(question_norm) >= 2 and question_norm in n:
+        return 1.5                          # 问题比节名短（「配置」对上「配置与调试」）
+    if len(question_norm) >= 2:
+        qg = {question_norm[i:i + 2] for i in range(len(question_norm) - 1)}
+        ng = {n[i:i + 2] for i in range(len(n) - 1)}
+        if qg and qg <= ng:
+            return 1.0                      # 问题的每个两字词都在节名里（「排查」→「排查步骤」）
+    return 0.0
+
+
+def _note_section_rows(conn, question: str, scope: dict) -> tuple[list[dict], list[str]]:
+    """按笔记小节名定位：把范围笔记的标题层级当目录，命中就取整节。
+
+    手册那套「章节 → 页码范围」在笔记上不存在（catalog 要求 manual_id 非空，
+    toc_index 也要手册；笔记 2005 块虽全带 title_path，一条都进不去）。
+    所以这里直接在范围内现算一张小目录：一篇笔记通常 6~15 块、2~4 个小节，成本可忽略。
+
+    返回 (块列表, 命中的「笔记 / 小节」)。块上带 note_title_hit + note_section_hit，
+    这样配额、`_weak_hit`、库外清噪、联网闸全部按「这一节就是答案」处理。
+    """
+    q = re.sub(r"[\s\W_]+", "", question or "")
+    if len(q) < 2:
+        return [], []
+    paths = _note_scope_paths(conn, scope)
+    if not paths:
+        return [], []
+    placeholders = ",".join("?" * len(paths))
+    try:
+        rows = conn.execute(
+            "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type,"
+            " c.manual_id, c.page, c.seq FROM chunk c"
+            f" WHERE c.note_path IN ({placeholders}) AND c.status='ready'"
+            " ORDER BY c.seq", tuple(paths)).fetchall()
+    except sqlite3.OperationalError:
+        return [], []
+    if not rows:
+        return [], []
+
+    # 每个块登记到它的每一级上级标题下（路径第 0 段是笔记标题，从第 1 段起算小节）
+    sections: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        d = dict(r)
+        segs = [s.strip() for s in (d.get("title_path") or "").split(" / ") if s.strip()]
+        for seg in segs[1:]:
+            sections.setdefault((d["note_path"], seg), []).append(d)
+    if not sections:
+        return [], []
+
+    scored: list[tuple[float, int, str, str]] = []
+    for (path, name), blocks in sections.items():
+        s = _section_match_score(q, name)
+        if s > 0:
+            scored.append((s, len(blocks), path, name))
+    if not scored:
+        return [], []
+    # 分高的先取；同分取块多的（概括性小节通常更完整）
+    scored.sort(key=lambda x: (-x[0], -x[1], x[3]))
+    picked: list[tuple[str, str]] = []
+    for _, _, path, name in scored:
+        if (path, name) in picked:
+            continue
+        picked.append((path, name))
+        if len(picked) >= NOTE_SECTION_MAX:
+            break
+
+    out: list[dict] = []
+    seen: set[int] = set()
+    for path, name in sorted(picked, key=lambda pn: -len(sections[pn])):
+        for d in sections[(path, name)]:
+            if d["id"] in seen:
+                continue
+            seen.add(d["id"])
+            d["note_title_hit"] = True
+            d["note_section_hit"] = True
+            d["note_section"] = name
+            out.append(d)
+    if not out:
+        return [], []
+    return _enrich(conn, out), [f"{p} / {n}" for p, n in picked]
 
 
 _ENTRY_ONLY_TITLE_RE = re.compile(r"[\s0-9.\-–—·]*[A-Za-z][A-Za-z0-9_+#.]*")
@@ -1555,7 +1830,13 @@ def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[di
     # 按目录匹配分挑，不按精排分：这一路的意义就是绕开精排对整页的低估。
     cands.sort(key=lambda c: -float(c.get("toc_score") or 0))
     extra = cands[:limit]
-    return extra + chunks if extra else chunks
+    if not extra:
+        return chunks
+    # 客户名命中的笔记块仍排最前：用户问的是「这家客户上次什么情况」，
+    # 手册章节页是补充材料，不该把它挤到笔记前面去。
+    head = [c for c in chunks if c.get("note_title_hit")]
+    tail = [c for c in chunks if not c.get("note_title_hit")]
+    return head + extra + tail
 
 
 def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
@@ -1738,6 +2019,16 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 单开一路按词边界匹配，权重更高，命中词条本体时能直接顶到前面。
     cmd_rows = _command_rows(conn, search_q)
 
+    # 客户名/项目名路（售后笔记）：客户名只存在于 note_file.customer，
+    # 正文里一次都不出现（见 _note_rows 的说明），不加这一路就永远 0 命中。
+    note_rows, note_names = _note_rows(conn, search_q)
+    if note_rows:
+        logger.info("客户/项目名命中笔记：%s → %d 块", "、".join(note_names), len(note_rows))
+    # 笔记小节路：仅「当前笔记 / 当前项目」范围生效（手册有目录索引，笔记没有）
+    sec_rows, sec_names = _note_section_rows(conn, search_q, scope)
+    if sec_rows:
+        logger.info("笔记小节命中：%s → %d 块", "、".join(sec_names), len(sec_rows))
+
     # RRF 融合（去重：同一 chunk 取各路较优排名叠加）
     # 权重口径：主关键词路 1.0；扩展关键词路 0.9（英文术语是「借来」的，略低于用户原话）；
     # 主向量路 1.0、扩展语义路 0.8（术语对齐是助攻）；命令路 1.8（精确命中词条最值钱）。
@@ -1747,6 +2038,12 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         weighted.extend((lst, 0.9) for lst in fts_lists[1:])
     weighted.extend((lst, 1.0 if i == 0 else 0.8) for i, lst in enumerate(vec_lists))
     weighted.append((cmd_rows, CMD_WEIGHT))
+    # 客户/项目名路：命中的是「这篇笔记就是你要的」，与命令路同档
+    if note_rows:
+        weighted.append((note_rows, NOTE_NAME_WEIGHT))
+    # 笔记小节路：结构命中，比整篇笔记更精确，权重略高
+    if sec_rows:
+        weighted.append((sec_rows, NOTE_SECTION_WEIGHT))
     # 目录路：LLM 按语义挑出的章节，比关键词更接近用户真正想问的功能。
     # 但它带推测成分（选错就会引入噪声），所以不压过命令名精确匹配，交给精排裁决。
     if cat_rows:
@@ -1782,12 +2079,20 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     seen_text: set[str] = set()
     cat_meta = {c["id"]: c.get("catalog_section") or 0 for c in cat_rows}
     cat_meta.update({c["id"]: c.get("catalog_section") or 0 for c in toc_rows})
+    note_ids = {c["id"] for c in note_rows}
+    sec_meta = {c["id"]: c.get("note_section") or "" for c in sec_rows}
     for cid, score in sorted(scores.items(), key=lambda kv: -kv[1]):
         chunk = first[cid]
         chunk["rrf_score"] = round(score, 6)
         if cid in cat_meta:
             chunk["catalog_hit"] = True   # 目录映射命中（供 _select_with_coverage 放宽配额）
             chunk["catalog_section"] = cat_meta[cid]
+        if cid in note_ids:
+            chunk["note_title_hit"] = True  # 客户名/项目名命中：整篇都是答案，配额与分数闸都豁免
+        if cid in sec_meta:
+            chunk["note_title_hit"] = True   # 小节命中同理：这一节就是答案
+            chunk["note_section_hit"] = True
+            chunk["note_section"] = sec_meta[cid]
         if is_toc_only(chunk):
             continue  # 只有标题的目录块：不占 top_k，也别喂给模型
         # 范围判定已经在融合阶段做过（见上面的 in-scope 名次），这里不再重复
@@ -1818,6 +2123,19 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             if len(extra) >= CATALOG_PRIORITY * 2:
                 break
         merged.extend(extra)
+
+    # 客户名命中的笔记块同样保底进候选池：整篇 9 块若被 collect_limit 截掉一半，
+    # 模型只能看到「现象」看不到「排查步骤」，等于把笔记答成一句报警描述。
+    if note_ids:
+        present = {c["id"] for c in merged}
+        for cid in note_ids:
+            if cid in present:
+                continue
+            chunk = first.get(cid)
+            if chunk is None or is_toc_only(chunk):
+                continue
+            chunk["note_title_hit"] = True
+            merged.append(chunk)
 
     # 专题型问题（2026-12-06）：短问句 + 单一对象（「ACS 回零」）。判定放在候选池成型之后，
     # 因为要看命中是否集中在一两本文档；放宽的是「名额 + 单文档配额 + 按节回填」三件事。
@@ -1854,20 +2172,24 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                 # 精排后不直接截断，再按文档分配最终名额（跨产品覆盖）
                 keep = TOPICAL_KEEP if topical else rerank["keep"]
                 cap = TOPICAL_DOC_CAP if topical else DOC_CAP
-                merged = _select_with_coverage(scored, keep, focus or rerank_q, per_doc_cap=cap)
+                merged = _select_with_notes(scored, keep, focus or rerank_q, per_doc_cap=cap)
                 merged = _expand_siblings(conn, merged)
                 if topical and params.get("section_expand", True):
                     merged = _section_expand(conn, merged)
+                # 笔记已占满名额时不再补手册页（2026-12-08）：客户名/项目名命中是「这一篇就是
+                # 答案」，回填进来的却是其它手册的页——实测问「聚康 有什么问题」，8 块笔记之外
+                # 塞进 3 块「19.1 常见问题列表」「ACS 连接第三方驱动器」，答案开头就先提 ACS 丢帧。
+                notes_only = any(c.get("note_title_hit") for c in merged)
                 # 页级回填放在最后：前两步都只在「块」里找，被切碎的表/代码只有整页才还原。
-                pages = ([] if not params.get("page_backfill", True) else
+                pages = ([] if notes_only or not params.get("page_backfill", True) else
                          _page_backfill(conn, merged, search_q, scope,
                                         query_expand.glossary_groups(search_q)))
                 merged = merged + pages
                 # 示例补齐：资料里一个示例都没有时，补捞同手册含 Example 的那页。
-                if params.get("example_backfill", True):
+                if params.get("example_backfill", True) and not notes_only:
                     merged = merged + _example_rows(
                         conn, search_q, merged, query_expand.glossary_groups(search_q))
-                merged = _rescue_toc(merged, scored)
+                merged = merged if notes_only else _rescue_toc(merged, scored)
                 merged = _slim_toc(merged)
                 return {"chunks": merged, "vector_used": vector_used, "reranked": True,
                         "rerank_candidates": len(before), "topical": topical,
@@ -1875,18 +2197,19 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     keep = TOPICAL_KEEP if topical else top_k
     cap = TOPICAL_DOC_CAP if topical else DOC_CAP
     pool = merged            # 截断前的候选池：_rescue_toc 要从里面捞回被挤掉的整页
-    merged = _select_with_coverage(merged, keep, focus or rerank_q or search_q, per_doc_cap=cap)
+    merged = _select_with_notes(merged, keep, focus or rerank_q or search_q, per_doc_cap=cap)
     merged = _expand_siblings(conn, merged)
     if topical and params.get("section_expand", True):
         merged = _section_expand(conn, merged)
-    pages = ([] if not params.get("page_backfill", True) else
+    notes_only = any(c.get("note_title_hit") for c in merged)   # 笔记占满名额，不再补手册页
+    pages = ([] if notes_only or not params.get("page_backfill", True) else
              _page_backfill(conn, merged, search_q, scope,
                             query_expand.glossary_groups(search_q)))
     merged = merged + pages
-    if params.get("example_backfill", True):
+    if params.get("example_backfill", True) and not notes_only:
         merged = merged + _example_rows(
             conn, search_q, merged, query_expand.glossary_groups(search_q))
-    merged = _rescue_toc(merged, pool)
+    merged = merged if notes_only else _rescue_toc(merged, pool)
     merged = _slim_toc(merged)
     return {"chunks": merged, "vector_used": vector_used, "reranked": False,
             "topical": topical, "page_backfill": len(pages), **trace}
@@ -1935,6 +2258,24 @@ SYSTEM_PROMPT = (
     "2f. 片段只有章节目录行、没有正文时（形如单独一行的\"2.6.3 MASTER\"），"
     "不得据此写\"手册只给了标题、无法展开\"：要再看其它片段和整页里是否已有该指令的正文；"
     "整批资料确实都没有正文，才写\"知识库中未找到该指令的详细说明\"；\n"
+    "2g. 若本次资料**全部**是标「网络」的条目（本机知识库一条都没有），说明这个问题"
+    "超出知识库范围：直接依据网络条目作答（按 2a 点名网站并标注角标），"
+    "不要回答\"知识库中未找到相关依据\"，也不要因为资料里没有手册/笔记就拒答；"
+    "网络条目里没有的具体店名、地址、价格、评分仍不得编造；\n"
+    # 排版（2026-12-07）：以前没有任何通用结构要求，只有 2c/2d 管「示例」和「指令」，
+    # 于是普通问答的版式完全取决于模型开不开思考——关掉思考时它按**材料输入顺序**
+    # 逐条复述（材料恰好是「来源1 文档猫、来源2 红衣舞网…」），输出成
+    # 「据X介绍…据Y介绍…」十几段连排，没有层级；开思考时模型自己会聚类分节。
+    # 把结构写死在这里，格式就不该再由 thinking 决定。
+    "2h. 排版（所有回答适用；2c 的代码块与 2d/2e 的四段式优先，不因本条压缩细节）：\n"
+    "① 结论先行：开头 1~2 句直接回答，不要先复述资料；\n"
+    "② 内容超过 3 条时按**主题**分节，用\"## 一、二、三\"，最多 5 节，"
+    "节名写主题（如\"二、必去景点\"），不要按来源分节（\"来源 1\"\"据某某站\"）；\n"
+    "③ 每节用\"- \"列要点，单条不超过两行；同类信息合并进同一条，不要一段一个来源；\n"
+    "④ 存在多个可比对象（景点、型号、参数档位）时用表格，表头写关键字段；\n"
+    "⑤ 来源角标标在要点末尾即可，「据 XX 站介绍」全篇出现一两次足够，"
+    "不要每段都以它开头；\n"
+    "⑥ 结尾一句话提示（如\"以上信息可能变动，以官方公告为准\"），不要重复正文；\n"
     "3. 若资料来自多本不同产品的手册，按手册分组说明：同一功能在不同产品里"
     "指令名/写法可能不同（如一本叫 JOG，另一本叫 J），要分别给出各自的手册名、"
     "指令写法、语法、参数与取值范围，并指出差异；不要只讲其中一本，也不要因为"
@@ -1962,23 +2303,115 @@ def _load_history(conn, session_id: int, before_id: int, limit: int | None = Non
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
-def _weak_hit(chunks: list[dict], result: dict) -> bool:
-    """本地命中了、但精排分低到说明不了问题（库里有这个品牌，只是没这条内容）。
+def _coverage_ratio(chunks: list[dict], question: str) -> float:
+    """问题实词在片段里的加权覆盖率（0~1）。
+
+    词表复用 `toc_index._tokens`：去掉「怎么/如何/参数」这类问句骨架，中文按 2-gram 拆，
+    再补术语表的英文词（「回零」→ homing），品牌词剔掉（手册里到处都是，没区分度）。
+    做不到分词，但判断「这段话跟问题沾不沾边」够用。
+    """
+    words = toc_index._tokens(question or "")
+    if not words:
+        return 1.0          # 问题里没有可用实词 → 不据此判弱（保守）
+    blob = " ".join(
+        f"{c.get('content') or ''} {c.get('title_path') or ''} {c.get('manual_name') or ''}"
+        for c in chunks
+    ).lower()
+    total = sum(words.values())
+    hit = sum(w for t, w in words.items() if str(t).lower() in blob)
+    return (hit / total) if total else 1.0
+
+
+# 泛词不进字面证据表（2026-12-08）：这些词在几乎每篇笔记/每本手册里都有，
+# 命中它们等于没命中。实测「现象」这轮捞回的 2 条块 top rerank 只有 0.003，
+# 若把「现象」当字面证据就会把一批无关块保下来，比联网更糟。
+_LITERAL_STOP = {
+    "问题", "现象", "原因", "处理", "方法", "参数", "设置", "说明", "注意", "报警", "故障",
+    "情况", "介绍", "使用", "配置", "调试", "功能", "作用", "原理", "区别", "对比", "资料",
+    "内容", "文档", "笔记", "手册", "步骤", "检查", "排查", "解决", "建议", "型号", "品牌",
+}
+
+
+def _literal_term(question: str) -> str:
+    """问题本身是不是「一个具体术语」（抖动 / 异响 / 回零 / 换相 / E_TYPE）。
+
+    只有这种问句才走字面命中豁免：长问句里实词多，随便一个词沾上都能算命中，
+    那就等于关掉了弱命中判定。泛词（现象 / 问题 / 参数…）一律不算。
+    """
+    text = branding.strip_brand_names(question or "")
+    text = _QUESTION_WORD_RE.sub(" ", text)
+    text = _INSTRUCTION_RE.sub(" ", text)
+    term = "".join(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", text).split())
+    # 把夹在里面的泛词摘掉：「抖动怎么处理」→「抖动处理」→「抖动」；「参数设置」→ 空。
+    for w in sorted(_LITERAL_STOP, key=len, reverse=True):
+        if w in term and len(term) - len(w) >= 2:
+            term = term.replace(w, "")
+    if not (2 <= len(term) <= 8):
+        return ""
+    return "" if term in _LITERAL_STOP else term
+
+
+def _literal_hits(chunks: list[dict], question: str) -> list[dict]:
+    """正文里**字面写着**问题那个词的片段。
+
+    精排（bge-reranker）对两字中文词天然低分：实测「抖动」命中 3 条自带「抖动」的块
+    （拉普拉斯-光伏、芯晖-晶圆检测、manual125 Application Note），精排只给 0.31/0.17/0.15；
+    「异响」命中 2 条（芯晖-半导体、manual124 控制器硬件故障），只有 0.10/0.09。
+    按分数它们全被判「证据过弱」→ 联网 → 再被「库外话题」整批清掉，于是笔记明明写了
+    也答不出来（答的是网页词典释义）。字面命中比精排分硬，必须单独认。
+    """
+    term = _literal_term(question)
+    if not term:
+        return []
+    low = term.lower()
+    return [c for c in chunks if low in (c.get("content") or "").lower()]
+
+
+def _has_literal_evidence(chunks: list[dict], question: str) -> bool:
+    """字面证据是否够硬：命中块 ≥2 条，或命中块里有笔记（笔记是「这个客户/项目遇到的事」）。
+
+    单条通用手册块里出现一次同名不等于答案（手册里「抖动」多是滤波参数表），
+    所以 ≥1 条笔记或 ≥2 条块才算数。
+    """
+    hits = _literal_hits(chunks, question)
+    if not hits:
+        return False
+    return len(hits) >= 2 or any(c.get("note_path") for c in hits)
+
+
+def _weak_hit(chunks: list[dict], result: dict, question: str = "") -> bool:
+    """本地命中了、但证据弱到说明不了问题（库里有这个品牌，只是没这条内容）。
 
     目录映射（catalog）命中的块分数天然偏低（跨语言 0.2~0.6），它们是「按语义猜到的
     章节」，不能因为分数低就判成未命中——那会把「位置触发 → PEG」这类最好的召回也丢掉。
     专题型问题（result["topical"]）另用一档更低的阈值，理由见 TOPICAL_WEAK_RERANK。
+
+    开 reranker 时沿用精排分阈值。**关 reranker 时不再直接放行**（2026-12-07）：
+    精排分不存在，但向量余弦和问题实词覆盖率还在，用双闸判——两闸同时成立才算弱，
+    否则「库外问题」这一整类永远触发不了联网，模型只能拿无关笔记硬答。
     """
-    if not chunks or not result.get("reranked") or result.get("catalog"):
+    if not chunks or result.get("catalog"):
         return False
-    # 页级索引按标题定位到了「讲这个主题的那一页」（page_index 权重：标题 3 倍于正文）：
-    # 这类页没有精排分，但它是比精排更强的证据——实测「ACS 回零」精排 0.421 判弱命中，
-    # 而页索引把【2-6】回零讲义 p2 排第一。有它就不该再调联网。
-    if any(c.get("page_hit") for c in chunks):
+    # 结构性证据比分数更硬，一律不判弱：页索引按标题定位到的页、目录路按章节取到的页、
+    # 目录映射猜中的节。实测「ACS 回零」精排 0.421 会被判弱，而页索引把它排第一。
+    # 客户名/项目名命中的笔记同样豁免：那整篇就是答案（客户名不在正文里，覆盖率闸天然为 0，
+    # 不豁免会把「易高」这类问题判成库外、送去联网）。
+    if any(c.get("page_hit") or c.get("toc_hit") or c.get("catalog_hit")
+           or c.get("note_title_hit") for c in chunks):
         return False
-    top = max((float(c.get("rerank_score") or 0) for c in chunks), default=0.0)
-    threshold = TOPICAL_WEAK_RERANK if result.get("topical") else WEAK_HIT_RERANK
-    return top < threshold
+    # 字面命中同样是硬证据（2026-12-08）：问句就是那一个词，片段正文里明明白白写着它，
+    # 精排分低是因为「两字中文词 × 长英文块/短笔记」这种组合本来就不给高分，不是没命中。
+    if _has_literal_evidence(chunks, question):
+        return False
+    if result.get("reranked"):
+        top = max((float(c.get("rerank_score") or 0) for c in chunks), default=0.0)
+        threshold = TOPICAL_WEAK_RERANK if result.get("topical") else WEAK_HIT_RERANK
+        return top < threshold
+    # 无精排分：双闸。只有向量路收回来的块带 similarity，纯关键词命中的块没有。
+    sims = [float(c["similarity"]) for c in chunks if c.get("similarity") is not None]
+    if sims and max(sims) >= VECTOR_WEAK_SIM:
+        return False            # 分数闸不成立 → 当命中处理（保守）
+    return _coverage_ratio(chunks, question) < WEAK_COVER_RATIO
 
 
 def _concept_missing(chunks: list[dict], groups: list[list[str]]) -> bool:
@@ -2059,6 +2492,29 @@ def _compose_user(question: str, chunks: list[dict], subject: list[str] | None =
             f"（注意：本次检索到的片段没有一条提到「{'、'.join(off_device)}」，"
             f"它们属于其它设备，不得当作该设备的依据。若网络条目为空或同样无关，"
             f"就直接说明知识库中没有该设备的资料，不要用这些片段作答。）\n"
+        )
+    # 笔记小节命中（2026-12-08）：问题本身就是这一节的名字（「排查步骤」「配置」），
+    # 资料已经取到整节。不加这句模型会当「只写了两个字、信息不足」而回问澄清——
+    # 实测问「配置」时它一边复述配置内容一边说「无法给出针对性回答」，等于白检索。
+    _secs = sorted({c.get("note_section") for c in chunks
+                    if c.get("note_section_hit") and c.get("note_section")})
+    if _secs:
+        parts.append(
+            f"（本次命中的是笔记小节「{'、'.join(_secs)}」，问题就是这一节的名字："
+            f"请直接把这些小节的内容原样整理成答案——有哪几项就列哪几项，"
+            f"不要回问澄清，也不要答「未找到」。）\n"
+        )
+    # 客户名/项目名命中（2026-12-08）：整篇笔记已经全在资料里，用户问「安图生物」要的是
+    # **清单**（那天、哪个项目、什么问题、怎么处理的）。只写「归纳」模型会合成一段笼统
+    # 总结，用户看到的就是「我的笔记好像没被用上」。小节命中时不加（那一节才是答案）。
+    _notes = sorted({c.get("note_path") for c in chunks
+                     if c.get("note_title_hit") and c.get("note_path")})
+    if _notes and not _secs:
+        parts.append(
+            f"（本次命中的是售后笔记原文，共 {len(_notes)} 篇：{'、'.join(_notes)}。"
+            f"请**按篇逐条罗列**，一篇都不许漏：每篇先写「笔记 / 项目 / 日期」，再按原文"
+            f"列出现象、配置、排查步骤、处理结论；全部列完后再用一两句归纳共同点。"
+            f"不要把几篇合并成一段笼统总结，不要回问澄清，也不要答「知识库中未找到」。）\n"
         )
     if chunks:
         has_web = any(c.get("source_type") == "web" for c in chunks)
@@ -2435,12 +2891,21 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
 
             # 联网兜底（2026-12-05）：本地搜不到 / 捞错了设备 / 命中太弱，才花这次钱。
             # search() 在开关关闭/未配 Key 时直接返回 []，异常也吞在里面，不阻断问答。
-            weak_hit = _weak_hit(chunks, result)
+            weak_hit = _weak_hit(chunks, result, question)
             if weak_hit:
-                logger.info("本地命中分数过低（top rerank %.3f），按未命中处理",
-                            max((float(c.get("rerank_score") or 0) for c in chunks), default=0))
+                top = max((float(c.get("rerank_score") or c.get("similarity") or 0)
+                           for c in chunks), default=0.0)
+                logger.info("本地命中证据过弱（top %.3f，reranked=%s），按未命中处理",
+                            top, bool(result.get("reranked")))
             web_chunks: list[dict] = []
-            if not chunks or off_topic or weak_hit or concept_missing:
+            # 客户名/项目名命中的笔记是「这一整篇就是答案」：不再联网。客户名不在正文里，
+            # 覆盖率闸与精排分都天然偏低，不豁免就会把「易高」送去搜成德国 ELGO 编码器。
+            note_hit = any(c.get("note_title_hit") for c in chunks)
+            if note_hit:
+                logger.info("命中客户/项目笔记（%s），按笔记作答、不联网",
+                            "、".join(sorted({c.get("note_path") or "" for c in chunks
+                                              if c.get("note_title_hit")})))
+            if (not chunks or off_topic or weak_hit or concept_missing) and not note_hit:
                 t_web = time.perf_counter()
                 web_q = topic_carry.build_query(question, focus, result.get("search_q"),
                                                 result.get("expanded"))
@@ -2469,13 +2934,24 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                     logger.info("丢掉 %d 条属于其它设备的片段，改用联网结果",
                                 len(chunks) - len(kept))
                 chunks = kept
-            if concept_missing and web_chunks:
+            if concept_missing and web_chunks and not note_hit:
                 # 概念缺失时同理：只命中大词的块不能跟着网络结果一起进 prompt。
                 kept = _drop_uncovered(chunks, concept_groups)
                 if len(kept) != len(chunks):
                     logger.info("丢掉 %d 条只命中大词的片段（未覆盖问题概念）",
                                 len(chunks) - len(kept))
                 chunks = kept
+
+            if weak_hit and not focus and not off_topic and web_chunks and not note_hit \
+                    and not _has_literal_evidence(chunks, question):
+                # 库外话题（2026-12-07）：问题里没有设备/品牌线索（focus 为空），本地是
+                # 「沾边就进」——实测「郑州美食推荐」捞回 22 条 C#/Markdown/部署笔记。
+                # off_topic 要求 focus 非空、_drop_uncovered 要求术语组非空，都管不到这一类，
+                # 于是这些无关块会排在网络条目前面进 prompt：模型要么照着编程笔记答，
+                # 要么逐条声明「资料 [5] 出现了郑州，但不能作为依据」——白占 context。
+                # 有网络结果时整批丢掉，只留网络条目；没网络结果则原样保留（可能真沾边）。
+                logger.info("库外话题：丢掉 %d 条无关本地片段，只用联网结果", len(chunks))
+                chunks = []
 
             if (not chunks or off_topic or concept_missing) and not web_chunks and not history:
                 # 首问且本地+联网都没命中：明确未找到（不浪费 LLM 调用）。
