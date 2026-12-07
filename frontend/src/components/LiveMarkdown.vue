@@ -1004,22 +1004,27 @@ defineExpose({ focus, focusText })
   font-size: 18px;
   margin: 6px 0 10px;
   line-height: 1.5;
+  color: var(--h1-ink);
 }
 .blk-render :deep(h2) {
   font-size: 15.5px;
   margin: 12px 0 6px;
   padding-bottom: 4px;
   border-bottom: 1px solid var(--line-soft);
+  color: var(--h2-ink);
 }
 .blk-render :deep(h3) {
   font-size: 13.5px;
   margin: 11px 0 5px;
+  color: var(--h3-ink);
 }
+/* h4~h6 共用一支青色：标题层级到这一档已经很细，再分色反而乱 */
 .blk-render :deep(h4),
 .blk-render :deep(h5),
 .blk-render :deep(h6) {
   font-size: 13px;
   margin: 9px 0 4px;
+  color: var(--h4-ink);
 }
 .blk-render :deep(p) {
   margin: 0 0 6px;

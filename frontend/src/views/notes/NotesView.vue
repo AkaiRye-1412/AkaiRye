@@ -1696,9 +1696,11 @@ onUnmounted(() => {
 .editor-foot-right { margin-left: auto; }
 
 /* 预览区 markdown 排版（与 RAG 回答区保持同一口径） */
-.md :deep(h1) { font-size: 19px; margin: 4px 0 10px; }
-.md :deep(h2) { font-size: 15.5px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line-soft); }
-.md :deep(h3) { font-size: 13.5px; margin: 14px 0 6px; }
+.md :deep(h1) { font-size: 19px; margin: 4px 0 10px; color: var(--h1-ink); }
+.md :deep(h2) { font-size: 15.5px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line-soft); color: var(--h2-ink); }
+.md :deep(h3) { font-size: 13.5px; margin: 14px 0 6px; color: var(--h3-ink); }
+/* h4~h6 共用青色，与 LiveMarkdown 纸面保持一致 */
+.md :deep(h4), .md :deep(h5), .md :deep(h6) { color: var(--h4-ink); }
 .md :deep(p) { margin: 6px 0; line-height: 1.8; color: var(--ink-2); }
 .md :deep(ul),
 .md :deep(ol) { margin: 6px 0; padding-left: 20px; line-height: 1.85; color: var(--ink-2); }

@@ -819,7 +819,13 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
   border-bottom: 1px solid var(--line-soft);
   font-weight: 620;
 }
-.md :deep(h1) { font-size: 14px; }
+/* 回答里的标题按 H1→H4 分级上色（与笔记纸面同一套令牌，用户 2026-12-07 指定） */
+.md :deep(h1) { font-size: 14px; color: var(--h1-ink); }
+.md :deep(h2) { color: var(--h2-ink); }
+.md :deep(h3) { color: var(--h3-ink); }
+.md :deep(h4) { color: var(--h4-ink); }
+.md :deep(h5),
+.md :deep(h6) { color: var(--h4-ink); }
 .md :deep(p) { margin: 4px 0; }
 /* ==高亮==：浏览器默认亮黄在深色主题下太扎眼，走令牌 */
 .md :deep(mark) {
