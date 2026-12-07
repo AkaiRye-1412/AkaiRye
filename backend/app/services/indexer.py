@@ -148,7 +148,10 @@ def _embed_texts(conn, texts: list[str], on_batch=None) -> list[list[float]] | N
     from openai import OpenAI
 
     local = embedding.is_local(base_url)
-    client = OpenAI(base_url=base_url, api_key=embedding.api_key(cfg), timeout=120)
+    # max_retries=0：OpenAI SDK 默认自带 2 次内部重试，遇到 429 会「1 次请求变 3 次」，
+    # 和下面的指数退避叠在一起等于把限频放大三倍（实测日志里 429 三连发就是这么来的）。
+    # 重试交给下面这段可控的退避逻辑，请求量降下来反而不容易触发限频。
+    client = OpenAI(base_url=base_url, api_key=embedding.api_key(cfg), timeout=120, max_retries=0)
     # 分批调用：云端（火山）单次 input 上限 10 条；本机 Ollama 可以放大，免得 1400 块跑成上百批
     batch = 32 if local else 10
     out: list[list[float]] = []
