@@ -314,6 +314,18 @@ async function pickDbFileDir() {
   dbFileDir.value = r.path
 }
 
+/**
+ * 笔记根目录（vault_root）：附件服务的基准路径。
+ * 单独给一个入口是因为它长期没有 UI——空值时笔记里的图片会全部 404
+ * （attachments.attach_root() 主动抛 KeyError，不会落到程序目录），
+ * 而用户此前只能在「售后笔记索引位置」里加目录，那字段附件根本不读。
+ */
+async function pickVaultRoot() {
+  const r = await pickFolder()
+  if (r.status !== 'ok') return
+  paths.vault_root = r.path
+}
+
 function removeRoot(key: RootGroupKey, index: number) {
   paths[key].splice(index, 1)
 }
@@ -1919,11 +1931,39 @@ const indexPct = computed(() => {
           <div class="cfg-ic amber"><Icon name="folder" :size="17" /></div>
           <div class="cfg-head-text">
             <h3>索引位置</h3>
-            <span>6 类索引位置各自可自定义（前 5 类最多 3 个，第 1 个为主位置；草稿箱为单目录）</span>
+            <span>笔记根目录为附件的基准路径；6 类索引位置各自可自定义（前 5 类最多 3 个，第 1 个为主位置；草稿箱为单目录）</span>
           </div>
         </header>
 
         <div class="cfg-body">
+          <!-- 笔记根目录（vault_root）：附件与草稿箱的基准路径。
+               2026-12-07 从「隐藏字段」提到界面：它为空时笔记图片全 404，
+               而设置页此前没有任何入口，用户只能去改数据库。 -->
+          <div class="vault-root-field">
+            <label class="field">
+              <span class="field-label">
+                笔记根目录
+                <em class="field-badge">附件基准路径 · 必须填仓库根</em>
+              </span>
+              <div class="db-dir-row">
+                <input
+                  v-model="paths.vault_root"
+                  class="input mono"
+                  placeholder="D:\Notes"
+                  spellcheck="false"
+                />
+                <button class="btn ghost sm" type="button" :disabled="picking" @click="pickVaultRoot">
+                  <Icon name="folder" :size="13" />选择…
+                </button>
+              </div>
+              <span class="field-help">
+                填 Obsidian 仓库的<b>根目录</b>（如 D:\Notes），不要填某个子文件夹。
+                笔记里的图片写成「_attachments/2026/xxx.png」这类相对路径，附件服务按「根目录 + 相对路径」定位文件；
+                留空会导致所有笔记图片裂图（接口返回 404）。
+              </span>
+            </label>
+          </div>
+
           <div class="loc-grid">
             <div v-for="g in ROOT_GROUPS" :key="g.key" class="loc-group">
               <div class="loc-head">
@@ -2390,6 +2430,10 @@ const indexPct = computed(() => {
 .db-dir-row .input { flex: 1; min-width: 0; }
 .db-dir-row .btn { flex: none; }
 .db-file-field { margin-top: 4px; padding-top: 11px; border-top: 1px dashed var(--line-soft); }
+/* 笔记根目录：放在 6 类索引位置之前，用下虚线把它和下面的列表分开——
+   它是附件的「基准」而不是并列的一组位置，视觉上要能看出层级。 */
+.vault-root-field { padding-bottom: 12px; margin-bottom: 2px; border-bottom: 1px dashed var(--line-soft); }
+.vault-root-field .field-help b { font-weight: 600; color: var(--ink-2); }
 @media (max-width: 1080px) {
   .loc-grid { grid-template-columns: minmax(0, 1fr); }
 }
