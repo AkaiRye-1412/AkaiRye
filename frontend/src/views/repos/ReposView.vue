@@ -183,6 +183,33 @@ function repoStateKind(r: GitRepo): 'ok' | 'warn' | 'err' | 'missing' {
   return 'ok'
 }
 
+/* ---- 四段提交流程的计数（用户 2026-12-07 指定口径）----
+ * 工作区 = 未暂存修改 + 未跟踪新文件（新文件也要 add 才算进暂存区）
+ * 暂存区 = 已 git add 待提交
+ * 提交   = 已 commit 但还没 push 的（= 领先远端的提交数）
+ * 上传   = 已推到 GitHub 的提交数 = 本地提交总数 − 待推送数
+ * 无法读到字段时（旧库未刷新 / 读取失败）统一回 0，避免出现 NaN。
+ */
+function workCount(r: GitRepo): number {
+  return (r.unstaged ?? 0) + (r.untracked ?? 0)
+}
+function workTip(r: GitRepo): string {
+  const mod = r.unstaged ?? 0
+  const unt = r.untracked ?? 0
+  return `未暂存修改 ${mod} 处 · 未跟踪新文件 ${unt} 个（都要 git add 才会进暂存区）`
+}
+function stagedCount(r: GitRepo): number {
+  return r.staged ?? 0
+}
+function pushedCount(r: GitRepo): number {
+  return Math.max(0, (r.commit_count ?? 0) - (r.ahead ?? 0))
+}
+function pushedTip(r: GitRepo): string {
+  const behind = r.behind ?? 0
+  const base = `已推送到远端的提交 ${pushedCount(r)} 笔`
+  return behind > 0 ? `${base} · 远端还有 ${behind} 笔待拉取` : base
+}
+
 onMounted(() => {
   void load()
   // 代码有改动 → 后端 watchdog 自动刷新并推送 repo.changed → 前端自动重拉，无需手动点「刷新」
@@ -339,21 +366,25 @@ onBeforeUnmount(() => {
             >{{ fmtRemoteUrl(r.remote_url) }}</a>
           </div>
 
-          <!-- 状态摘要（FR-GIT-04） -->
+          <!-- 状态摘要（FR-GIT-04）：工作区 → 暂存区 → 提交 → 上传，四段流水 -->
           <div class="rp-metrics">
-            <div class="rp-metric" :class="{ warn: (r.dirty ?? 0) > 0 }">
-              <span class="rp-metric-label">未提交</span>
-              <b>{{ r.dirty ?? '—' }}</b>
+            <div class="rp-metric" :class="{ warn: workCount(r) > 0 }" :title="workTip(r)">
+              <span class="rp-metric-label">工作区</span>
+              <b>{{ workCount(r) }}</b>
             </div>
-            <div class="rp-metric" :class="{ ahead: (r.ahead ?? 0) > 0 }">
-              <span class="rp-metric-label">领先</span>
+            <div class="rp-metric" :class="{ ahead: stagedCount(r) > 0 }" :title="`已 git add、等待 commit 的改动 ${stagedCount(r)} 处`">
+              <span class="rp-metric-label">暂存区</span>
+              <b>{{ stagedCount(r) }}</b>
+            </div>
+            <div class="rp-metric" :class="{ ahead: (r.ahead ?? 0) > 0 }" :title="`已 commit、还没 push 的提交 ${r.ahead ?? 0} 笔`">
+              <span class="rp-metric-label">提交</span>
               <b>{{ r.ahead ?? 0 }}</b>
             </div>
-            <div class="rp-metric" :class="{ behind: (r.behind ?? 0) > 0 }">
-              <span class="rp-metric-label">落后</span>
-              <b>{{ r.behind ?? 0 }}</b>
+            <div class="rp-metric" :class="{ behind: (r.behind ?? 0) > 0 }" :title="pushedTip(r)">
+              <span class="rp-metric-label">上传GitHub</span>
+              <b>{{ pushedCount(r) }}</b>
             </div>
-            <div class="rp-metric">
+            <div class="rp-metric" title="当前分支的提交总数">
               <span class="rp-metric-label">提交次数</span>
               <b>{{ r.commit_count ?? '—' }}</b>
             </div>
@@ -588,7 +619,7 @@ onBeforeUnmount(() => {
 /* 状态摘要 */
 .rp-metrics {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   margin-top: 11px;
   padding-top: 10px;
   border-top: 1px solid var(--line-soft);
@@ -599,11 +630,18 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 6px 9px;
+  padding: 6px 8px;
   border-radius: 8px;
   background: var(--hover);
 }
-.rp-metric-label { font-size: 9.5px; color: var(--muted); }
+/* 六格挤在一行：「上传GitHub」比其它标签长，标签单行省略，数字本身不换行 */
+.rp-metric-label {
+  font-size: 9.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .rp-metric b {
   font-size: 15px;
   font-weight: 650;

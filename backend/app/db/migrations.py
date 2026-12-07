@@ -201,6 +201,19 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v16 完成（目录索引 manual_toc：章节→页码范围）")
 
+    if 17 not in applied:
+        # 仓库卡片四段（2026-12-07）：原来只有 dirty 一个总数，看不出「改了没 add」
+        # 和「add 了没 commit」。拆成三段存：staged（已暂存）/ unstaged（未暂存）/
+        # untracked（未跟踪新文件）。旧行为 NULL，下次刷新由 read_status 填充。
+        _migrate_v17_git_repo_worktree_columns(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(17, 'git_repo_worktree_split', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v17 完成（git_repo 增加 staged / unstaged / untracked）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。
@@ -437,6 +450,22 @@ def _migrate_v6_git_repo_columns(conn: sqlite3.Connection) -> None:
         if name not in existing:
             conn.execute(f"ALTER TABLE git_repo ADD COLUMN {name} {decl}")
     # 旧行为 NULL：下次刷新（GET /api/repos 或后台线程）由 read_status 填充
+
+
+# v17：git_repo 增加工作区三段的计数（列已存在则跳过，兼容 v16 旧库）
+_GIT_REPO_V17_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("staged", "INTEGER"),
+    ("unstaged", "INTEGER"),
+    ("untracked", "INTEGER"),
+)
+
+
+def _migrate_v17_git_repo_worktree_columns(conn: sqlite3.Connection) -> None:
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(git_repo)").fetchall()}
+    for name, decl in _GIT_REPO_V17_COLUMNS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE git_repo ADD COLUMN {name} {decl}")
+    # 旧行为 NULL：下次刷新由 read_status 填充
 
 
 def _migrate_v2_note_file_columns(conn: sqlite3.Connection) -> None:

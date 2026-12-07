@@ -500,6 +500,12 @@ export interface GitRepo {
   ahead: number | null
   behind: number | null
   dirty: number | null
+  /** 已暂存（git add 过、待 commit）的条目数 */
+  staged: number | null
+  /** 已跟踪文件在工作区的修改/删除数（不含未跟踪新文件） */
+  unstaged: number | null
+  /** 未跟踪的新文件数（还没 git add） */
+  untracked: number | null
   last_commit: string | null
   last_commit_at: string | null
   remote_url: string | null

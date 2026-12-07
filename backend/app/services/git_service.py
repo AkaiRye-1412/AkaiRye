@@ -143,8 +143,13 @@ def _walk_repos(root: Path, depth: int) -> list[Path]:
     return out
 
 
-def _run_git(path: str, args: list[str]) -> str:
-    """跑一条只读 git 命令，返回 stdout 文本（去尾换行）。失败抛异常。"""
+def _run_git(path: str, args: list[str], strip: bool = True) -> str:
+    """跑一条只读 git 命令，返回 stdout 文本（默认去首尾空白）。失败抛异常。
+
+    strip=False 是给 `status --porcelain` 用的：它的每行前两位是状态位，
+    第一行若以空格开头（" M file" = 工作区改动未暂存），整体 strip 会把那个
+    前导空格吃掉，X/Y 错位一格 → 未暂存被误判成已暂存（实测踩过）。
+    """
     proc = subprocess.run(
         ["git", "-C", path, *args],
         capture_output=True,
@@ -155,20 +160,46 @@ def _run_git(path: str, args: list[str]) -> str:
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "git 命令失败").strip()[:300])
+    if not strip:
+        return proc.stdout
     return proc.stdout.strip()
+
+
+def _split_porcelain(status_out: str) -> tuple[int, int, int, int]:
+    """把 `git status --porcelain` 拆成（总条目, 已暂存, 未暂存, 未跟踪）。
+
+    porcelain v1 每行两列状态位：XY。X 是索引（暂存区）相对 HEAD 的变化，
+    Y 是工作区相对索引的变化；`??` 是未跟踪。同一文件可以既暂存又未暂存
+    （例如 `MM`：add 过之后又改了一笔），这时两段各计一次——用户要看的正是
+    「暂存区里那份」和「工作区又改的」分别有多少，不是互斥分类。
+    """
+    lines = [ln for ln in status_out.splitlines() if ln.strip()]
+    staged = unstaged = untracked = 0
+    for ln in lines:
+        x = ln[0] if len(ln) > 0 else " "
+        y = ln[1] if len(ln) > 1 else " "
+        if x == "?" and y == "?":
+            untracked += 1
+            continue
+        if x not in (" ", "?"):
+            staged += 1
+        if y not in (" ", "?"):
+            unstaged += 1
+    return len(lines), staged, unstaged, untracked
 
 
 def read_status(path: str) -> dict:
     """读单个仓库的只读状态（FR-GIT-04）。
 
-    返回字段：branch / ahead / behind / dirty / last_commit / last_commit_at /
-             remote_url / commit_count。
+    返回字段：branch / ahead / behind / dirty / staged / unstaged / untracked /
+             last_commit / last_commit_at / remote_url / commit_count。
     任何一条命令失败（detached HEAD、无远端、损坏仓库等）都整体记 error，
     由调用方决定是否继续（单仓失败不拖垮整批）。
     """
     branch = ""
     ahead = behind = 0
     dirty = 0
+    staged = unstaged = untracked = 0
     last_commit = ""
     last_commit_at = ""
     remote_url = ""
@@ -177,9 +208,10 @@ def read_status(path: str) -> dict:
     # 当前分支（detached HEAD 时 rev-parse 会非零，记 error）
     branch = _run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"])
 
-    # 未提交文件数：porcelain 每行一个变更；untracked 也计入「未提交」
-    status_out = _run_git(path, ["status", "--porcelain"])
-    dirty = len([ln for ln in status_out.splitlines() if ln.strip()])
+    # 未提交文件数：porcelain 每行一个变更；untracked 也计入「未提交」。
+    # 同时拆出三段，供仓库卡片显示「工作区 / 暂存区」各多少（用户 2026-12-07 指定）
+    status_out = _run_git(path, ["status", "--porcelain"], strip=False)
+    dirty, staged, unstaged, untracked = _split_porcelain(status_out)
 
     # 领先/落后远端：仅在存在上游时有效；无上游（本地仓）不报错，按 0 处理
     try:
@@ -219,6 +251,9 @@ def read_status(path: str) -> dict:
         "ahead": ahead,
         "behind": behind,
         "dirty": dirty,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
         "last_commit": last_commit,
         "last_commit_at": last_commit_at,
         "remote_url": remote_url,
@@ -305,10 +340,12 @@ def _upsert(conn, path: str, fields: dict) -> None:
     conn.execute(
         """
         INSERT INTO git_repo (path, display, refreshed_at, branch, ahead, behind,
-                              dirty, last_commit, last_commit_at, remote_url,
+                              dirty, staged, unstaged, untracked,
+                              last_commit, last_commit_at, remote_url,
                               commit_count, error)
         VALUES (:path, :display, :refreshed_at, :branch, :ahead, :behind,
-                :dirty, :last_commit, :last_commit_at, :remote_url,
+                :dirty, :staged, :unstaged, :untracked,
+                :last_commit, :last_commit_at, :remote_url,
                 :commit_count, :error)
         ON CONFLICT(path) DO UPDATE SET
             display=excluded.display,
@@ -317,6 +354,9 @@ def _upsert(conn, path: str, fields: dict) -> None:
             ahead=excluded.ahead,
             behind=excluded.behind,
             dirty=excluded.dirty,
+            staged=excluded.staged,
+            unstaged=excluded.unstaged,
+            untracked=excluded.untracked,
             last_commit=excluded.last_commit,
             last_commit_at=excluded.last_commit_at,
             remote_url=excluded.remote_url,
@@ -331,6 +371,9 @@ def _upsert(conn, path: str, fields: dict) -> None:
             "ahead": fields.get("ahead"),
             "behind": fields.get("behind"),
             "dirty": fields.get("dirty"),
+            "staged": fields.get("staged"),
+            "unstaged": fields.get("unstaged"),
+            "untracked": fields.get("untracked"),
             "last_commit": fields.get("last_commit"),
             "last_commit_at": fields.get("last_commit_at"),
             "remote_url": fields.get("remote_url"),
@@ -350,6 +393,9 @@ def _repo_dict(row) -> dict:
         "ahead": row["ahead"],
         "behind": row["behind"],
         "dirty": row["dirty"],
+        "staged": row["staged"],
+        "unstaged": row["unstaged"],
+        "untracked": row["untracked"],
         "last_commit": row["last_commit"],
         "last_commit_at": row["last_commit_at"],
         "remote_url": row["remote_url"],
