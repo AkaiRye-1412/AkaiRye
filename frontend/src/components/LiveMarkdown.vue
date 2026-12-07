@@ -1029,18 +1029,6 @@ defineExpose({ focus, focusText })
 .blk-render :deep(p:last-child) {
   margin-bottom: 0;
 }
-/* 浅色下正文加黑（用户 2026-12-05 两轮要求）：
- * 浅色全透明后正文直接压在壁纸上，--ink-2（#3e3c37）和同一块里的小标题并排时明显发灰，
- * 读着像「次要信息」。先提到 --ink（#17181a），草稿箱仍嫌淡，再往纯黑走一档。
- * text-shadow 0.3px 是「增粗」不是发光：中文在 13.5px / 常规字重下笔画偏细，
- * 靠这一点点点描让笔画实一点，比直接加 font-weight（雅黑只有 Regular/Bold，会突然变粗）稳。
- * 深色不动：深色下 --ink 更亮，正文过亮会抢标题层次。 */
-:root[data-theme='light'] .blk-render :deep(p),
-:root[data-theme='light'] .blk-render :deep(ul),
-:root[data-theme='light'] .blk-render :deep(ol) {
-  color: #0a0b0d;
-  text-shadow: 0 0 0.3px currentColor;
-}
 /* 图片：Obsidian 老图（![[...]]）也走这里，别撑破纸面；width 属性（![[图|400]]）交给 max-width 收口 */
 .blk-render :deep(img) {
   max-width: 100%;

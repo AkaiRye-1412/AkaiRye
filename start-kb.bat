@@ -13,6 +13,7 @@ if not exist "%~dp0data\logs" mkdir "%~dp0data\logs"
 REM 本机 CPU 保守设置：只在需要的线程上跑，避免满载触发蓝屏
 set OMP_NUM_THREADS=1
 set MKL_NUM_THREADS=1
+set PYTHONIOENCODING=utf-8
 
 echo [%date% %time%] 启动工作台 >> "%~dp0data\logs\server.log"
-"D:\Python313\python.exe" run.py >> "%~dp0data\logs\server.log" 2>&1
+python run.py >> "%~dp0data\logs\server.log" 2>&1
