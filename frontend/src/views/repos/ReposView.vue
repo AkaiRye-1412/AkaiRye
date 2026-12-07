@@ -294,7 +294,7 @@ onBeforeUnmount(() => {
         <p>项目开发暂时不可用</p>
         <span class="empty-sub">{{ loadError }}</span>
         <div class="rp-empty-actions">
-          <button class="btn ghost sm" @click="load">重试</button>
+          <button class="btn ghost sm" @click="load()">重试</button>
           <button class="btn ghost sm" @click="openSettings">去设置项目开发索引位置</button>
         </div>
       </div>
