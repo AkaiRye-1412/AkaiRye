@@ -10,6 +10,9 @@ htmlcov/
 
 # ================= Node / 前端构建 =================
 node_modules/
+# 前端产物不入库（2026-12-07 决定）：dist 每次构建 hash 全变，入库会让
+# git 持续膨胀、且易出现「源码与产物不一致」的假象。改为由 start-kb.bat
+# 在检测到 dist/index.html 缺失时自动 npm install + npm run build。
 frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
@@ -22,6 +25,9 @@ data/workbench.db-shm
 data/backups/
 data/logs/
 *.log
+# 手册目录索引：toc_index.render_md() 从 manual_toc 表渲染的运行产物，
+# 数据本身在本机库里，重建索引时自动再生成，不入库。
+data/pdf_index.md
 
 # ================= 本机环境与密钥 =================
 .env
