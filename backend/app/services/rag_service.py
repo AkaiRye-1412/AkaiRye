@@ -2837,6 +2837,20 @@ def _no_content_words(question: str) -> bool:
     return True
 
 
+def _should_clarify(scope: dict, subject: list[str] | None, question: str) -> bool:
+    """无实词问句要不要改成反问（而不是联网/硬答）。
+
+    三个前提（2026-12-09 实测后收紧）：
+    ① **必须全库**——「什么问题」在「当前笔记」范围里是有意义的（就是这篇记了什么，
+       q10/q11/q12 靠这个），只有全库才是没头没脑；
+    ② **表头同义词没命中**——「问题描述」全库问是有解的（笔记里有「现象」小节），
+       那一档交给 `_HEADER_ALIASES`；
+    ③ **没有承接设备**——上一轮交代过对象，交给模型按历史答。
+    """
+    return (_scope_is_all(scope) and not subject
+            and not _header_alias(question) and _no_content_words(question))
+
+
 def _literal_hits(chunks: list[dict], question: str) -> list[dict]:
     """正文里**字面写着**问题那个词的片段。
 
@@ -3493,11 +3507,13 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                             "、".join(sorted({c.get("note_path") or "" for c in chunks
                                               if c.get("note_title_hit")})))
             # 无实词问句（「什么问题」「问题描述」）：本地必然 0 命中，联网也只会拿回
-            # 词典释义，正解是反问。承接了设备的追问（subject 非空）不在此列——那种情况
-            # 上一轮已经交代了对象，交给模型按历史答。
-            clarify = not chunks and not subject and _no_content_words(question)
+            # 词典释义，正解是反问。前提见 `_should_clarify`。
+            # 这里**不等 chunks 为空**：目录/向量路对任何问句都能撞回几条（「什么问题」实测取回
+            # 4 条目录命中的碎页），那种命中不是证据，留着只会让模型照着碎页编。
+            clarify = _should_clarify(scope, subject, question)
             if clarify:
-                logger.info("问句没有可检索的实词（%r），不联网、反问澄清", question)
+                logger.info("问句没有可检索的实词（%r）且是全库范围：不联网、反问澄清", question)
+                chunks = []
             if (not chunks or off_topic or weak_hit or concept_missing) and not note_hit \
                     and not clarify:
                 t_web = time.perf_counter()

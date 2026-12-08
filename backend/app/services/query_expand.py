@@ -47,6 +47,14 @@ GLOSSARY: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # 抱闸 / 制动
     (("抱闸", "刹车", "制动", "松闸", "抱闸释放", "抱闸信号"),
      ("brake", "brake release", "OUTBRAKE", "BRK")),
+    # 位置触发 / 飞拍（PEG）：车间黑话，手册里叫 Position Event Generation。
+    # 以前只靠 catalog（LLM 猜章节）和章节向量兜，两路都不稳：catalog 要 2~4s 且同一问题两次
+    # 选不同节；章节向量对「位置触发怎么配置 / 飞拍」最高只到 0.436（<0.45 证据线），#111 讲义
+    # 进不了候选 —— 于是本地被判「证据过弱」，整批被库外清噪丢掉，答案全靠联网。
+    # 这里有稳定的中英对照，进术语表最省事：扩出 PEG 后 FTS 直接命中 PEG 章节。
+    # 不放「位置」这个单字：会撞上「关闭对位置误差检测」这类 2-gram 假命中。
+    (("位置触发", "飞拍", "位置事件", "位置比较输出"),
+     ("PEG", "position event", "position event generation")),
     # 限位 / 软限位
     (("限位", "正限位", "负限位", "硬限位", "极限开关", "限位开关"),
      ("limit switch", "hard stop", "limit", "LLIMIT")),

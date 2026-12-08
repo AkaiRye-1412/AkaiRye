@@ -115,3 +115,51 @@ def test_ask_with_content_words_still_searches(client, monkeypatch):
     _wait_done(client, r["message_id"])
 
     assert queries, "库外问题仍然要联网"
+
+
+# ---- 反问的三个前提（全库 / 无同义词 / 无承接设备） -----------------------------
+
+
+@pytest.mark.parametrize("scope,subject,q,expect", [
+    ({"mode": "all"}, None, "什么问题", True),
+    ({"mode": "all"}, None, "什么样的问题", True),
+    # 「当前笔记」范围里「什么问题」是有意义的（这篇记了什么），不能反问
+    ({"mode": "current"}, None, "什么问题", False),
+    ({"mode": "project"}, None, "什么问题", False),
+    # 表头同义词能解出来，交给别名路
+    ({"mode": "all"}, None, "问题描述", False),
+    # 承接了设备 → 按历史答
+    ({"mode": "all"}, ["松下", "a6l"], "什么问题", False),
+    # 有实词
+    ({"mode": "all"}, None, "回零", False),
+])
+def test_should_clarify(scope, subject, q, expect):
+    assert rag_service._should_clarify(scope, subject, q) is expect
+
+
+def test_clarify_drops_junk_hits(client, monkeypatch):
+    """反问时本地那几条碎页要丢掉：留着模型会照着碎页编，而不是反问。"""
+    client.put("/api/config", json={"search": {"enabled": True, "api_key": "k"}})
+    junk = {"id": None, "source_type": "note", "note_path": "笔记/无关.md", "manual_id": None,
+            "manual_name": None, "title_path": "", "page": None,
+            "content": "HTML 语义超文本标记语言 WAI-ARIA", "toc_hit": True, "toc_score": 3.0}
+    monkeypatch.setattr(rag_service, "retrieve",
+                        lambda conn, q, scope, **kw: {"chunks": [dict(junk)], "vector_used": True,
+                                                     "reranked": True, "search_q": q})
+    monkeypatch.setattr(search_service, "search", lambda conn, q, **k: [])
+    prompts: list[str] = []
+
+    def fake_stream(conn, messages):
+        prompts.append(messages[-1]["content"])
+        return iter(["您想了解哪家客户？"])
+
+    monkeypatch.setattr(rag_service, "_llm_stream", fake_stream)
+
+    s = client.post("/api/rag/sessions", json={}).json()
+    r = client.post("/api/rag/ask", json={
+        "session_id": s["id"], "question": "什么问题", "scope": {"mode": "all"},
+    }).json()
+    _wait_done(client, r["message_id"])
+
+    assert "WAI-ARIA" not in prompts[-1]     # 碎页没进 prompt
+    assert "反问" in prompts[-1]
