@@ -81,6 +81,9 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         # 与 catalog 的分工：catalog 让 LLM 猜章节（治「飞拍」这类术语体系不同的黑话），
         # 这条路按标题字面匹配、不走 LLM，页码是精确的（拿到就直读该页）。
         "toc_route": True,        # 是否启用目录索引召回（见 toc_index / rag_service._toc_rows）
+        # 章节向量路（2026-12-08）：章节标题语义定位，治「飞拍/位置触发」这类字面路 0 命中
+        # 的黑话。只在目录字面路没强命中时跑一次 embedding（见 section_index / rag_service）。
+        "section_vector": True,   # 是否启用章节向量召回
     },
     "dashboard": {"follow_up_days": 7, "default_range": "month"},
     # 外观（设置页「背景图片」）：图片目录 + 当前文件名；文件名为空 = 前端内置的 /bg.jpg。
@@ -302,6 +305,8 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     out["example_backfill"] = _flag(raw.get("example_backfill"), True)
     # 目录路（2026-12-07）：默认开。不走 LLM、只读目录表，成本接近 0。
     out["toc_route"] = _flag(raw.get("toc_route"), True)
+    # 章节向量路（2026-12-08）：默认开。表未建/无向量时自动缺席（section_index.available）。
+    out["section_vector"] = _flag(raw.get("section_vector"), True)
     return out
 
 

@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 
 from app.services import (
     branding, catalog, config_service, indexer, page_index, query_expand, reranker,
-    search_service, textutil, toc_index, topic_carry,
+    search_service, section_index, textutil, toc_index, topic_carry,
 )
 from app.ws.events import broker
 
@@ -134,6 +134,17 @@ TOC_MAX_SECTIONS = 6           # 最多采纳几节（回零这类问题要凑�
 TOC_PAGES_PER_SECTION = 2      # 每节保底页数（实际页数按页密度在 _toc_rows 里自适应，2~6）
 TOC_MAX_CHARS = 16000          # 目录路总字数上限（整页**不截断**，示例代码多在一节末尾）
 TOC_WHOLE_CHARS = 5200         # 薄讲义整本给的封顶（【2-6】整本 4122 字，一本就够回答「八种方式」）
+
+# 章节向量路（2026-12-08，08 文档 4.5 / P1-5）：目录路只认标题字面，认不出「飞拍 / 位置触发」
+# 这类中文黑话；catalog 让 LLM 从章节清单里猜（2~4s，同一问题两次能选不同节）。这条路把
+# 章节标题做成小向量索引做语义定位，命中后仍交给 _toc_rows 取整页，不另造取页逻辑。
+# 只在「目录字面路没强命中」时跑：省一次 embedding，也避免与目录路重复取同一节。
+SECTION_VECTOR_WEIGHT = 1.2    # 与字面目录路同档：实测降到 0.9 会把 q24 的整本讲义挤掉
+SECTION_VECTOR_MAX = 6         # 最多采纳几节（每本 1 节，靠 _slim_toc 按精排删无关页）
+SECTION_VECTOR_PER_MANUAL = 1  # 同一本手册只取 1 节：定位用，多节只会占整页名额
+# 章节向量「够近」的余弦线：≥ 此值才算「明显相关」，可在 _weak_hit 里当证据
+# （无关问题实测 0.37~0.39，正常相关的黑话命中 0.42~0.48）
+SECV_WEAK_COS = 0.45
 
 CONCEPT_TAIL = r"\s*(?:command|commands|method|methods|function|functions|variable|variables|指令|命令|变量|函数)"
 
@@ -363,6 +374,9 @@ def citations_of_message(conn, message_id: int) -> list[dict]:
 def _scope_predicate(conn, scope: dict) -> object:
     """返回 chunk 行 → bool 的范围判定函数（FR-RAG-17 四种模式）。"""
     mode = scope.get("mode") or "all"
+    # 品牌范围回退：零/弱命中时允许把 brand=NULL 的未分类手册纳入一次。
+    # 默认 False，保持“品牌范围优先精度”的语义；由 retrieve 的兜底逻辑置 True。
+    include_unclassified = bool(scope.get("include_unclassified"))
     if mode == "all":
         return lambda chunk: True
 
@@ -409,7 +423,11 @@ def _scope_predicate(conn, scope: dict) -> object:
             if not brands:
                 return False
             if chunk.get("manual_id"):
-                return chunk.get("manual_brand") in brands
+                brand = chunk.get("manual_brand")
+                if brand in brands:
+                    return True
+                # 未分类手册：只有回退时才纳入；已打标品牌仍按精确匹配
+                return bool(include_unclassified and not brand)
             if set(chunk.get("note_brands") or []) & set(brands):
                 return True
             return branding.block_mentions(chunk.get("content") or "", brands)
@@ -1441,9 +1459,11 @@ def _scope_manuals(conn, scope: dict) -> list[int] | None:
         brands = scope.get("brands") or []
         if not brands:
             return None
-        rows = conn.execute(
-            "SELECT id FROM manual WHERE brand IN (%s)" % ",".join("?" * len(brands)), list(brands)
-        ).fetchall()
+        include_unclassified = bool(scope.get("include_unclassified"))
+        sql = "SELECT id FROM manual WHERE brand IN (%s)" % ",".join("?" * len(brands))
+        if include_unclassified:
+            sql += " OR brand IS NULL"
+        rows = conn.execute(sql, list(brands)).fetchall()
         return [r[0] for r in rows] or None
     return None
 
@@ -1839,6 +1859,93 @@ def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[di
     return head + extra + tail
 
 
+def _brand_term_missing(conn, question: str, chunks: list[dict]) -> bool:
+    """品牌范围内，问题的“具体术语”在已打标片段里完全没出现，但未分类手册里有。
+
+    为什么需要（2026-12-08 实测）：仅用 _weak_hit 的覆盖率闸，品牌手册里的泛词
+    （“配置/设置/说明”）会把覆盖率撑上去，于是“Agito PEG 配置”这种问题被判成
+    “有命中”，永远不触发未分类回退；而 PEG 实际只写在 brand=NULL 的讲义里。
+    这里只认 _literal_term 抽出的具体术语（飞拍/回零/PEG…），泛词不算；且要求
+    未分类手册里真的能搜到该术语，避免为了回退而回退。
+    """
+    term = _literal_term(question)
+    if not term:
+        return False
+    low = term.lower()
+    blob = " ".join(
+        f"{c.get('content') or ''} {c.get('title_path') or ''}" for c in chunks
+    ).lower()
+    if low in blob:
+        return False
+    expr = textutil.phrase_expr(term)
+    if not expr:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
+            " JOIN manual m ON m.id=c.manual_id"
+            " WHERE m.brand IS NULL AND chunk_fts MATCH ? LIMIT 1",
+            (expr,),
+        ).fetchone()
+    except Exception:  # noqa: BLE001 —— 探测失败按“不回退”处理
+        return False
+    return row is not None
+
+
+def _maybe_brand_fallback(conn, question: str, scope: dict, result: dict, *,
+                          top_k, min_similarity, rerank, history_hint) -> dict:
+    """品牌范围零/弱命中时，自动把 brand=NULL 的未分类手册纳入一次（P0-4）。
+
+    为什么只在这种情况下回退：品牌范围默认要保证精度，直接全量纳入未分类手册会把
+    通用资料/别的品牌内容混进 ACS/高创的答案；只有已打标手册给不出像样证据时，
+    才值得用“含未分类”换召回。回退只做一次，用 include_unclassified 标记防止递归。
+    """
+    if scope.get("mode") != "brand" or scope.get("include_unclassified"):
+        result.setdefault("brand_fallback", False)
+        return result
+    brands = scope.get("brands") or []
+    if not brands:
+        result.setdefault("brand_fallback", False)
+        return result
+    chunks = result.get("chunks") or []
+    # 客户/项目名命中的笔记是“这整篇就是答案”，不因品牌范围回退去掺手册
+    if any(c.get("note_title_hit") for c in chunks):
+        result.setdefault("brand_fallback", False)
+        return result
+    # 已有像样证据就不回退：回退的代价是精度，不是默认行为。
+    # 例外：证据只是“泛词覆盖”，问题的具体术语只存在于未分类手册里（见 _brand_term_missing）。
+    if chunks and not _weak_hit(chunks, result, question) \
+            and not _brand_term_missing(conn, question, chunks):
+        result.setdefault("brand_fallback", False)
+        return result
+    try:
+        has_unclassified = conn.execute(
+            "SELECT 1 FROM manual WHERE brand IS NULL LIMIT 1"
+        ).fetchone() is not None
+    except Exception:  # noqa: BLE001 —— 表缺失/锁冲突时保守不回退
+        has_unclassified = False
+    if not has_unclassified:
+        result.setdefault("brand_fallback", False)
+        return result
+
+    new_scope = dict(scope, include_unclassified=True)
+    try:
+        fb = retrieve(conn, question, new_scope, top_k=top_k,
+                      min_similarity=min_similarity, rerank=rerank,
+                      history_hint=history_hint)
+    except Exception as e:  # noqa: BLE001 —— 回退失败保留原结果，不阻断问答
+        logger.warning("品牌未分类回退失败（保留原结果）：%s", str(e)[:160])
+        result.setdefault("brand_fallback", False)
+        return result
+    if not fb.get("chunks"):
+        result.setdefault("brand_fallback", False)
+        return result
+    fb["brand_fallback"] = True
+    logger.info("品牌范围回退：纳入未分类手册后命中 %d 条（原 %d 条）",
+                len(fb["chunks"]), len(chunks))
+    return fb
+
+
 def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
              min_similarity: float | None = None, rerank: dict | None = None,
              history_hint: str | None = None) -> dict:
@@ -1909,6 +2016,50 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         except Exception as e:  # noqa: BLE001 —— 目录路失败绝不能阻断检索
             logger.warning("目录路失败（跳过）：%s", str(e)[:160])
 
+    # 章节向量路（P1-5，2026-12-08）：目录路按标题字面匹配，「飞拍 / 位置触发」这类中文
+    # 黑话在标题里没有对应词，字面路 0 命中；catalog 让 LLM 猜，2~4s 且不稳定（实测同一
+    # 问题两次选不同节，q24 一次命中手册 111、一次变成 PROBECONFIG）。这里用章节标题的
+    # 语义向量定位，命中后走同一个 _toc_rows 取整页，不另造取页逻辑。
+    # 只在目录字面路没有强命中时跑：省一次 embedding，也避免两条路取同一节。
+    # 「目录路真的命中了」才跳过章节向量：分数够高说明标题里有实打实的概念词。
+    # 若只看「有没有条目」，「位置触发」这类问题会被「关闭对位置误差检测」这种
+    # 撞 2-gram 的假命中占位，反而把唯一能认出 PEG 的路关掉。
+    toc_strong = bool(toc_secs) and max(s["score"] for s in toc_secs) >= 2.5
+    secv_secs: list[dict] = []
+    secv_rows: list[dict] = []
+    if params.get("section_vector", True) and not toc_strong:
+        try:
+            secv_ids = _scope_manuals(conn, scope)
+            secv_secs = section_index.lookup(
+                conn, search_q, manual_ids=secv_ids,
+                limit=SECTION_VECTOR_MAX, per_manual=SECTION_VECTOR_PER_MANUAL)
+            if secv_secs and toc_secs:
+                taken = {(int(s.get("manual_id") or 0), int(s.get("page") or 0))
+                         for s in toc_secs}
+                secv_secs = [s for s in secv_secs
+                             if (int(s["manual_id"]), int(s["page"])) not in taken]
+            if secv_secs:
+                secv_rows = _toc_rows(conn, secv_secs, pred)
+                # 每本手册里最可信的那一节的余弦（整页取回后仍要知道「当初为什么选它」）
+                best_cos: dict[int, float] = {}
+                for s in secv_secs:
+                    mid = int(s.get("manual_id") or 0)
+                    best_cos[mid] = max(best_cos.get(mid, 0.0), float(s.get("cosine") or 0))
+                for row in secv_rows:
+                    # 语义命中要能和「标题字面命中」区分开：后者是「这一节就是答案」的
+                    # 硬证据，前者只是「去这一页看看」（无关问题也能有 0.37~0.39 的余弦，
+                    # 实测「郑州美食推荐」对「Bode 图」0.388）。这个标记用于 _weak_hit
+                    # 不把整页当硬证据，但块照常参与 RRF 与精排分判定。
+                    row["secv_hit"] = True
+                    row["secv_cos"] = best_cos.get(int(row.get("manual_id") or 0), 0.0)
+                logger.info("章节向量命中（cos）：%s", [
+                    f"#{s['manual_id']}p{s['page']} {s['title'][:24]} {s.get('cosine')}"
+                    for s in secv_secs])
+        except Exception as e:  # noqa: BLE001 —— 章节向量失败绝不能阻断检索
+            logger.warning("章节向量路失败（跳过）：%s", str(e)[:160])
+    # 余弦 ≥0.6 视为语义硬命中：该跳 catalog 了（LLM 选章节 2~4s，边际收益已不高）
+    secv_strong = any(float(s.get("cosine") or 0) >= 0.6 for s in secv_secs)
+
     # 目录映射路（第二层，2026-12-02）：中文黑话 → 手册章节标题。
     # 「位置触发」「飞拍」这类说法没有稳定的中英对照——手册里叫 Position Event Generation，
     # 直译成 position trigger 反而 0 命中。这条路不打字面，而是把手册目录摊给 LLM，
@@ -1916,11 +2067,8 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 术语表已经认出来的概念不再走这条路（多花 2~4s 选章节，边际收益很低）；
     # 目录路已经命中章节时同样跳过——那是同一个「按目录定位」的便宜版本。
     cq = {"sections": [], "source": "", "candidates": 0}
-    # 「目录路真的命中了」才跳过 catalog：分数够高说明标题里有实打实的概念词。
-    # 若只看「有没有条目」，「位置触发」这类问题会被「关闭对位置误差检测」这种
-    # 撞 2-gram 的假命中占位，反而把唯一能认出 PEG 的 catalog 路关掉。
-    toc_strong = bool(toc_secs) and max(s["score"] for s in toc_secs) >= 2.5
-    if params.get("catalog_expand", True) and not xq.get("glossary_hit") and not toc_strong:
+    if params.get("catalog_expand", True) and not xq.get("glossary_hit") \
+            and not toc_strong and not secv_strong:
         try:
             cq = catalog.select(conn, search_q, scope, allow_llm=params.get("catalog_llm", True))
         except Exception as e:  # noqa: BLE001 —— 目录映射失败绝不能阻断检索
@@ -1946,6 +2094,10 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         "catalog_source": cq["source"],
         "toc": [{"manual_id": s["manual_id"], "title": s["title"], "page": s["page"],
                  "page_end": s["page_end"], "score": s["score"]} for s in toc_secs],
+        "section_vector": [{"manual_id": s["manual_id"], "title": s["title"],
+                            "page": s["page"], "page_end": s["page_end"],
+                            "cosine": s.get("cosine"), "score": s["score"]}
+                           for s in secv_secs],
     }
 
     # 非全库范围时两路都要过取：scope 过滤发生在召回之后，先截断会让范围内的块
@@ -2051,6 +2203,9 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 目录路：章节标题字面命中，比 catalog 的猜测更确定，权重同档
     if toc_rows:
         weighted.append((toc_rows, TOC_WEIGHT))
+    # 章节向量路：标题语义命中，同样是「定位」证据，与目录路同档
+    if secv_rows:
+        weighted.append((secv_rows, SECTION_VECTOR_WEIGHT))
 
     scores: dict[int, float] = {}
     first: dict[int, dict] = {}
@@ -2079,6 +2234,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     seen_text: set[str] = set()
     cat_meta = {c["id"]: c.get("catalog_section") or 0 for c in cat_rows}
     cat_meta.update({c["id"]: c.get("catalog_section") or 0 for c in toc_rows})
+    cat_meta.update({c["id"]: c.get("catalog_section") or 0 for c in secv_rows})
     note_ids = {c["id"] for c in note_rows}
     sec_meta = {c["id"]: c.get("note_section") or "" for c in sec_rows}
     for cid, score in sorted(scores.items(), key=lambda kv: -kv[1]):
@@ -2191,9 +2347,14 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                         conn, search_q, merged, query_expand.glossary_groups(search_q))
                 merged = merged if notes_only else _rescue_toc(merged, scored)
                 merged = _slim_toc(merged)
-                return {"chunks": merged, "vector_used": vector_used, "reranked": True,
-                        "rerank_candidates": len(before), "topical": topical,
-                        "page_backfill": len(pages), **trace}
+                return _maybe_brand_fallback(
+                    conn, question, scope,
+                    {"chunks": merged, "vector_used": vector_used, "reranked": True,
+                     "rerank_candidates": len(before), "topical": topical,
+                     "page_backfill": len(pages), **trace},
+                    top_k=top_k, min_similarity=min_similarity, rerank=rerank,
+                    history_hint=history_hint,
+                )
     keep = TOPICAL_KEEP if topical else top_k
     cap = TOPICAL_DOC_CAP if topical else DOC_CAP
     pool = merged            # 截断前的候选池：_rescue_toc 要从里面捞回被挤掉的整页
@@ -2211,8 +2372,13 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             conn, search_q, merged, query_expand.glossary_groups(search_q))
     merged = merged if notes_only else _rescue_toc(merged, pool)
     merged = _slim_toc(merged)
-    return {"chunks": merged, "vector_used": vector_used, "reranked": False,
-            "topical": topical, "page_backfill": len(pages), **trace}
+    return _maybe_brand_fallback(
+        conn, question, scope,
+        {"chunks": merged, "vector_used": vector_used, "reranked": False,
+         "topical": topical, "page_backfill": len(pages), **trace},
+        top_k=top_k, min_similarity=min_similarity, rerank=rerank,
+        history_hint=history_hint,
+    )
 
 
 # ---- Prompt 组装 --------------------------------------------------------------
@@ -2396,8 +2562,20 @@ def _weak_hit(chunks: list[dict], result: dict, question: str = "") -> bool:
     # 目录映射猜中的节。实测「ACS 回零」精排 0.421 会被判弱，而页索引把它排第一。
     # 客户名/项目名命中的笔记同样豁免：那整篇就是答案（客户名不在正文里，覆盖率闸天然为 0，
     # 不豁免会把「易高」这类问题判成库外、送去联网）。
+    # 章节向量命中（secv_hit）**不**算结构性证据：它只是「去这一页看看」，余弦 0.35~0.45
+    # 在完全无关的问题上也会出现（实测「郑州美食推荐」对「Bode 图」0.388，曾把这条库外题
+    # 误判成 strong_local）。整页仍参与下面的精排分/覆盖率判定——q24 的 #111 讲义靠 0.675
+    # 过关，q34 的整页精排 0.005 照样判弱。
+    strict = [c for c in chunks if not c.get("secv_hit")]
     if any(c.get("page_hit") or c.get("toc_hit") or c.get("catalog_hit")
-           or c.get("note_title_hit") for c in chunks):
+           or c.get("note_title_hit") for c in strict):
+        return False
+    # 章节向量里「够近」的那几节仍算证据（2026-12-08）：关精排时整页块没有 similarity，
+    # 覆盖率对跨语言又是天然 0，不认这一条，「Agito 位置触发怎么调」会把章节向量召回的
+    # #110（cos 0.48）整批判弱丢掉（实测品牌回退集 @10 ✓ → ✗）。0.45 是「明显相关」的分界：
+    # 无关问题（郑州美食推荐 0.388）仍在线上，正常相关（0.48）过关。
+    if any(c.get("secv_hit") and float(c.get("secv_cos") or 0) >= SECV_WEAK_COS
+           for c in chunks):
         return False
     # 字面命中同样是硬证据（2026-12-08）：问句就是那一个词，片段正文里明明白白写着它，
     # 精排分低是因为「两字中文词 × 长英文块/短笔记」这种组合本来就不给高分，不是没命中。

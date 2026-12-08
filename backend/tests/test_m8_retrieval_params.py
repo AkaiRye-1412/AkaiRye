@@ -86,6 +86,8 @@ def test_defaults_returned_when_not_configured(client):
         "example_backfill": True,
         # 目录路（2026-12-07）：问题 → 章节 → 页码范围 → 整页（toc_index 的 L3+L4）
         "toc_route": True,
+        # 章节向量路（2026-12-08）：章节标题语义定位（section_index；表未建时自动缺席）
+        "section_vector": True,
     }
 
 

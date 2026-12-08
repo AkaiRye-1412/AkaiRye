@@ -25,7 +25,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.services import config_service, indexer, page_index, pdf_parse, textutil, toc_index
+from app.services import (
+    config_service, indexer, page_index, pdf_parse, section_index, textutil, toc_index,
+)
 from app.ws.events import broker
 
 logger = logging.getLogger(__name__)
@@ -129,6 +131,10 @@ def delete_manual(conn, manual_id: int) -> dict:
         conn.commit()
     conn.execute("BEGIN")
     removed = _delete_chunks(conn, manual_id)
+    try:
+        section_index.delete(conn, [manual_id])
+    except Exception as e:      # 章节表可能未建：删除手册不能被它拖住
+        logger.warning("章节索引清理失败（manual %s）：%s", manual_id, e)
     conn.execute("DELETE FROM ingest_task WHERE manual_id=?", (manual_id,))
     conn.execute("DELETE FROM manual WHERE id=?", (manual_id,))
     conn.commit()
@@ -273,6 +279,12 @@ def index_manual(conn, manual_id: int) -> dict:
         toc_index.rebuild(conn, [manual_id])
     except Exception as e:      # 目录索引失败同样不能拖垮入库
         logger.warning("目录索引刷新失败（manual %s）：%s", manual_id, e)
+    # 章节向量跟着目录一起刷（2026-12-08）：源是刚重建的 manual_toc，单本几十~几百节，
+    # embedding 失败只写元数据（检索侧自动缺席），不阻断入库。
+    try:
+        section_index.rebuild(conn, [manual_id])
+    except Exception as e:
+        logger.warning("章节向量刷新失败（manual %s）：%s", manual_id, e)
     # 入库后顺手重写一份可读索引（data/pdf_index.md）。检索不读它，纯粹给人翻；
     # 放在这里是为了「加了新 PDF，索引不会漏」——全库重渲染 ~0.2s，随入库一起做。
     try:

@@ -214,6 +214,27 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v17 完成（git_repo 增加 staged / unstaged / untracked）")
 
+    if 18 not in applied:
+        # 章节向量索引（2026-12-08，08 文档 5.2）：章节标题 → 语义 → 页码范围。
+        # 源是 manual_toc（派生的派生），只建表不灌数据；向量由 services.section_index
+        # 显式 rebuild（embedding 未配置时只写元数据，检索侧自动缺席）。
+        # vec0 建表失败不阻断迁移：章节向量降级，字面目录路与 catalog 仍可用。
+        conn.executescript(_SECTION_INDEX_V18_SQL)
+        try:
+            conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS manual_section_vec "
+                f"USING vec0(embedding float[{VEC_DIM_DEFAULT}])"
+            )
+        except sqlite3.OperationalError as e:
+            logger.warning("manual_section_vec 建表失败（章节向量降级，重启自动重试）：%s", e)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(18, 'manual_section_vector', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v18 完成（章节向量索引 manual_section）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。
@@ -231,6 +252,28 @@ CREATE TABLE IF NOT EXISTS manual_toc (
 );
 CREATE INDEX IF NOT EXISTS idx_manual_toc_manual ON manual_toc (manual_id, page);
 CREATE INDEX IF NOT EXISTS idx_manual_toc_title ON manual_toc (title);
+"""
+
+
+# v18：章节向量索引。与 manual_toc 一对一派生（manual_id+seq 唯一），
+# content_hash 用来判断「标题/页码没变就不必重嵌」；dim 记实际向量维度（R4 自愈）。
+_SECTION_INDEX_V18_SQL = """
+CREATE TABLE IF NOT EXISTS manual_section (
+    id           INTEGER PRIMARY KEY,
+    manual_id    INTEGER NOT NULL REFERENCES manual(id),
+    seq          INTEGER NOT NULL,
+    level        INTEGER NOT NULL,
+    title        TEXT    NOT NULL,
+    path         TEXT,
+    page         INTEGER NOT NULL,
+    page_end     INTEGER NOT NULL,
+    content_hash TEXT    NOT NULL,
+    model_id     TEXT,
+    dim          INTEGER NOT NULL DEFAULT 0,
+    indexed_at   TEXT,
+    UNIQUE(manual_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_section_manual ON manual_section (manual_id, page);
 """
 
 

@@ -1,0 +1,1149 @@
+{
+  "generated_at": "2026-12-08T15:05:12+00:00",
+  "db": "E:\\AkaiRye\\data\\workbench.db",
+  "golden": "E:\\project\\AkaiRye\\AkaiRye\\backend\\tests\\retrieval_eval\\golden.jsonl",
+  "args": {
+    "topk": 10,
+    "page_tolerance": 1,
+    "allow_llm": false,
+    "fts_only": false,
+    "no_rerank": false,
+    "warmup_ms": 6997
+  },
+  "cases": [
+    {
+      "id": "q01",
+      "question": "科瑞",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:20260907.md"
+      ],
+      "group_hits": "笔记:20260907.md:1",
+      "top": "笔记 20260907.md 20260907 / 现象",
+      "chunks": 6,
+      "latency_ms": 393,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q02",
+      "question": "中特微",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:20260920.md"
+      ],
+      "group_hits": "笔记:20260920.md:1",
+      "top": "笔记 20260920.md 20260920 / 配置",
+      "chunks": 6,
+      "latency_ms": 447,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q03",
+      "question": "炬光",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        2,
+        1,
+        null,
+        null,
+        null
+      ],
+      "group_labels": [
+        "笔记:20260820.md",
+        "笔记:20260821.md",
+        "笔记:20260826.md",
+        "笔记:20260903.md",
+        "笔记:炬光-新项目.md"
+      ],
+      "group_hits": "笔记:20260820.md:2；笔记:20260821.md:1；笔记:20260826.md:—；笔记:20260903.md:—；笔记:炬光-新项目.md:—",
+      "top": "笔记 20260821.md 20260821 / 配置",
+      "chunks": 15,
+      "latency_ms": 456,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q04",
+      "question": "易高",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:易高-玻璃切割.md"
+      ],
+      "group_hits": "笔记:易高-玻璃切割.md:1",
+      "top": "笔记 易高-玻璃切割.md 玻璃切割 / 2026-11-28 新问题标题",
+      "chunks": 9,
+      "latency_ms": 471,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q05",
+      "question": "安图",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1,
+        3
+      ],
+      "group_labels": [
+        "笔记:20260825.md",
+        "笔记:20260904.md"
+      ],
+      "group_hits": "笔记:20260825.md:1；笔记:20260904.md:3",
+      "top": "笔记 20260825.md 20260825 / 现象",
+      "chunks": 16,
+      "latency_ms": 467,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q06",
+      "question": "聚康",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:聚康-3D打印.md"
+      ],
+      "group_hits": "笔记:聚康-3D打印.md:1",
+      "top": "笔记 聚康-3D打印.md 3D打印 / 2026-12-02 新问题标题",
+      "chunks": 8,
+      "latency_ms": 418,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q07",
+      "question": "安图生物 有哪些记录",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer",
+        "list"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1,
+        2
+      ],
+      "group_labels": [
+        "笔记:20260825.md",
+        "笔记:20260904.md"
+      ],
+      "group_hits": "笔记:20260825.md:1；笔记:20260904.md:2",
+      "top": "笔记 20260825.md 20260825 / 排查步骤",
+      "chunks": 15,
+      "latency_ms": 472,
+      "error": "",
+      "no_answer": false,
+      "require_all": true,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q08",
+      "question": "易高 玻璃切割 什么问题",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "note",
+        "customer"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:易高-玻璃切割.md"
+      ],
+      "group_hits": "笔记:易高-玻璃切割.md:1",
+      "top": "笔记 易高-玻璃切割.md 玻璃切割 / 2026-12-01 新问题标题",
+      "chunks": 9,
+      "latency_ms": 449,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q09",
+      "question": "聚康 点胶机 有什么问题",
+      "scope": {
+        "mode": "current",
+        "notePath": "聚康-3D打印.md"
+      },
+      "tags": [
+        "note",
+        "customer",
+        "current_scope"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:聚康-3D打印.md"
+      ],
+      "group_hits": "笔记:聚康-3D打印.md:1",
+      "top": "笔记 聚康-3D打印.md 3D打印 / 现象",
+      "chunks": 8,
+      "latency_ms": 869,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q10",
+      "question": "问题描述",
+      "scope": {
+        "mode": "current",
+        "notePath": "20260904.md"
+      },
+      "tags": [
+        "note",
+        "section",
+        "current_scope"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:20260904.md"
+      ],
+      "group_hits": "笔记:20260904.md:1",
+      "top": "笔记 20260904.md 20260904 / 现象",
+      "chunks": 3,
+      "latency_ms": 895,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q11",
+      "question": "现象",
+      "scope": {
+        "mode": "current",
+        "notePath": "20260904.md"
+      },
+      "tags": [
+        "note",
+        "section",
+        "current_scope"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:20260904.md"
+      ],
+      "group_hits": "笔记:20260904.md:1",
+      "top": "笔记 20260904.md 20260904 / 现象",
+      "chunks": 1,
+      "latency_ms": 852,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q12",
+      "question": "有什么问题",
+      "scope": {
+        "mode": "current",
+        "notePath": "聚康-3D打印.md"
+      },
+      "tags": [
+        "note",
+        "customer",
+        "current_scope",
+        "ellipsis"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "笔记:聚康-3D打印.md"
+      ],
+      "group_hits": "笔记:聚康-3D打印.md:1",
+      "top": "笔记 聚康-3D打印.md 3D打印 / 2026-12-02 新问题标题",
+      "chunks": 8,
+      "latency_ms": 938,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q13",
+      "question": "ACS 回零",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ]
+      },
+      "tags": [
+        "manual",
+        "cross_lingual",
+        "homing",
+        "unclassified_fallback"
+      ],
+      "pass5": false,
+      "pass10": true,
+      "mrr": 0.14285714285714285,
+      "ranks": [
+        7,
+        null
+      ],
+      "group_labels": [
+        "手册#4 p7,13,14,15,16,17 2.1.17 HOME/2.2 Predefined Homing Methods",
+        "手册#109 p7,13,14,15,16,17 2.1.17 HOME/2.2 Predefined Homing Methods"
+      ],
+      "group_hits": "手册#4 p7,13,14,15,16,17 2.1.17 HOME/2.2 Predefined Homing Methods:7；手册#109 p7,13,14,15,16,17 2.1.17 HOME/2.2 Predefined Homing Methods:—",
+      "top": "手册#94 p43 7.4 Home Switch",
+      "chunks": 13,
+      "latency_ms": 1780,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q14",
+      "question": "MASTER 指令怎么用",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "command"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.5,
+      "ranks": [
+        2,
+        null
+      ],
+      "group_labels": [
+        "手册#4 p149,150,151,53,56,57 2.6.3 MASTER",
+        "手册#105 p149,150,151,53,56,57 2.6.3 MASTER"
+      ],
+      "group_hits": "手册#4 p149,150,151,53,56,57 2.6.3 MASTER:2；手册#105 p149,150,151,53,56,57 2.6.3 MASTER:—",
+      "top": "手册#89 p712 MasterPos / 工作原理 / Master variable",
+      "chunks": 4,
+      "latency_ms": 479,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q15",
+      "question": "2.6.3 MASTER 的语法和示例",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "command",
+        "section"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.5,
+      "ranks": [
+        2
+      ],
+      "group_labels": [
+        "手册#4 p149,150,151 2.6.3 MASTER"
+      ],
+      "group_hits": "手册#4 p149,150,151 2.6.3 MASTER:2",
+      "top": "手册#89 p712 MasterPos / 工作原理 / Master variable",
+      "chunks": 4,
+      "latency_ms": 451,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q16",
+      "question": "JOG 指令在不同手册里怎么写",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "cross_manual",
+        "command"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        5,
+        1,
+        null,
+        6,
+        4
+      ],
+      "group_labels": [
+        "手册#4 p148,160,161,162,403,404",
+        "手册#6 p148,160,161,162,403,404",
+        "手册#7 p148,160,161,162,403,404",
+        "手册#88 p148,160,161,162,403,404",
+        "手册#105 p148,160,161,162,403,404"
+      ],
+      "group_hits": "手册#4 p148,160,161,162,403,404:5；手册#6 p148,160,161,162,403,404:1；手册#7 p148,160,161,162,403,404:—；手册#88 p148,160,161,162,403,404:6；手册#105 p148,160,161,162,403,404:4",
+      "top": "手册#6 p160 3.17.1 Jog",
+      "chunks": 9,
+      "latency_ms": 473,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 2,
+      "distinct_manuals": 4,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q17",
+      "question": "E_TYPE 反馈类型有哪些",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ]
+      },
+      "tags": [
+        "manual",
+        "parameter",
+        "cross_lingual"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "手册#4 p303,304,305 3.1.19.19 E_TYPE"
+      ],
+      "group_hits": "手册#4 p303,304,305 3.1.19.19 E_TYPE:1",
+      "top": "手册#4 p303 3.1.19.19 E_TYPE",
+      "chunks": 8,
+      "latency_ms": 1800,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q18",
+      "question": "HOMEDEF / 回零方式",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "cross_lingual",
+        "homing"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.25,
+      "ranks": [
+        4,
+        null
+      ],
+      "group_labels": [
+        "手册#4 p82,83,84,312,7,13 HOMEDEF/Predefined Homing Methods",
+        "手册#109 p82,83,84,312,7,13 HOMEDEF/Predefined Homing Methods"
+      ],
+      "group_hits": "手册#4 p82,83,84,312,7,13 HOMEDEF/Predefined Homing Methods:4；手册#109 p82,83,84,312,7,13 HOMEDEF/Predefined Homing Methods:—",
+      "top": "手册#89 p1064 HomingOn",
+      "chunks": 8,
+      "latency_ms": 837,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q19",
+      "question": "MFBDIR 的取值范围",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "parameter",
+        "table"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "手册#7 p379,380 MFBDIR"
+      ],
+      "group_hits": "手册#7 p379,380 MFBDIR:1",
+      "top": "手册#7 p379 MFBDIR",
+      "chunks": 16,
+      "latency_ms": 481,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q20",
+      "question": "ACS 限位开关怎么接",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ]
+      },
+      "tags": [
+        "manual",
+        "wiring",
+        "example"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.5,
+      "ranks": [
+        12,
+        2,
+        null,
+        null
+      ],
+      "group_labels": [
+        "手册#4 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证",
+        "手册#94 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证",
+        "手册#109 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证",
+        "手册#112 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证"
+      ],
+      "group_hits": "手册#4 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证:12；手册#94 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证:2；手册#109 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证:—；手册#112 p9,18,20,82,83,84 Home to Limit Switch/限位开关验证:—",
+      "top": "手册#4 p75 0 (default) - only one limit is detected",
+      "chunks": 13,
+      "latency_ms": 1825,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q21",
+      "question": "ACS 电子换相怎么调",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ]
+      },
+      "tags": [
+        "manual",
+        "topical",
+        "commutation"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        3,
+        2,
+        1
+      ],
+      "group_labels": [
+        "手册#4 p8,9,10,11,12,13 Commutation/换相",
+        "手册#94 p8,9,10,11,12,13 Commutation/换相",
+        "手册#108 p8,9,10,11,12,13 Commutation/换相"
+      ],
+      "group_hits": "手册#4 p8,9,10,11,12,13 Commutation/换相:3；手册#94 p8,9,10,11,12,13 Commutation/换相:2；手册#108 p8,9,10,11,12,13 Commutation/换相:1",
+      "top": "手册#108 p2 【2-5-电子换相】ACS 电机换相原理及特殊处理（整本讲义 p2-20）",
+      "chunks": 4,
+      "latency_ms": 1753,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 3,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q24",
+      "question": "位置触发怎么配置 / 飞拍",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "black_slang",
+        "unclassified"
+      ],
+      "pass5": false,
+      "pass10": false,
+      "mrr": 0.0,
+      "ranks": [
+        null,
+        null
+      ],
+      "group_labels": [
+        "手册#110 PEG/MARK",
+        "手册#111 PEG/MARK"
+      ],
+      "group_hits": "手册#110 PEG/MARK:—；手册#111 PEG/MARK:—",
+      "top": "手册#110 p56 10.0:1",
+      "chunks": 2,
+      "latency_ms": 487,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q25",
+      "question": "ACSPL+ 程序怎么执行",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "lecture"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.2,
+      "ranks": [
+        5,
+        null
+      ],
+      "group_labels": [
+        "手册#106",
+        "手册#121"
+      ],
+      "group_hits": "手册#106:5；手册#121:—",
+      "top": "手册#105 p10 ACSPL+ 运动序列",
+      "chunks": 13,
+      "latency_ms": 487,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q26",
+      "question": "Buffer 程序如何执行",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "lecture"
+      ],
+      "pass5": false,
+      "pass10": false,
+      "mrr": 0.0,
+      "ranks": [
+        null
+      ],
+      "group_labels": [
+        "手册#121"
+      ],
+      "group_hits": "手册#121:—",
+      "top": "手册#89 p1072 程序执行",
+      "chunks": 7,
+      "latency_ms": 469,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q27",
+      "question": "不同品牌回零方式对比",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "cross_brand",
+        "homing"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        5,
+        2,
+        1,
+        null
+      ],
+      "group_labels": [
+        "手册#4",
+        "手册#89",
+        "手册#101",
+        "手册#109"
+      ],
+      "group_hits": "手册#4:5；手册#89:2；手册#101:1；手册#109:—",
+      "top": "手册#101 p16 日期：2023-11-10 / 第二种回零方式（通过 Probe Touch） ",
+      "chunks": 12,
+      "latency_ms": 869,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 2,
+      "distinct_manuals": 3,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q28",
+      "question": "松下 A6L 编码器报警代码",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "no_answer",
+        "device",
+        "web"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": null,
+      "ranks": [],
+      "group_labels": [],
+      "group_hits": "—",
+      "top": "手册#4 p860 5.1.2.26 Faults",
+      "chunks": 3,
+      "latency_ms": 778,
+      "error": "",
+      "no_answer": true,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "off_topic",
+      "local_focus": [
+        "松下",
+        "A6L"
+      ],
+      "off_topic": true,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q29",
+      "question": "松下 CS 信号实时状态",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "no_answer",
+        "device",
+        "web",
+        "abbrev"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": null,
+      "ranks": [],
+      "group_labels": [],
+      "group_hits": "—",
+      "top": "手册#101 p6 日期：2023-11-10 / 关于欧姆龙/松下/台达等驱动器丢帧的问题",
+      "chunks": 5,
+      "latency_ms": 795,
+      "error": "",
+      "no_answer": true,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "off_topic",
+      "local_focus": [
+        "松下"
+      ],
+      "off_topic": true,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q30",
+      "question": "这本手册里回零怎么设置",
+      "scope": {
+        "mode": "current",
+        "manualId": 4
+      },
+      "tags": [
+        "manual",
+        "current_scope",
+        "homing"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.5,
+      "ranks": [
+        2
+      ],
+      "group_labels": [
+        "手册#4 p74,75,82,83,84 2.1.17 HOME/2.2 Predefined Homing Methods"
+      ],
+      "group_hits": "手册#4 p74,75,82,83,84 2.1.17 HOME/2.2 Predefined Homing Methods:2",
+      "top": "手册#4 p312 3.1.19.28 HOMEDEF",
+      "chunks": 8,
+      "latency_ms": 1737,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q31",
+      "question": "【2-7】PEG & MARK 配置",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "unclassified"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 0.5,
+      "ranks": [
+        2,
+        5
+      ],
+      "group_labels": [
+        "手册#110",
+        "手册#111"
+      ],
+      "group_hits": "手册#110:2；手册#111:5",
+      "top": "手册#4 p102 2.4 PEG and MARK Commands",
+      "chunks": 10,
+      "latency_ms": 498,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 2,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q32",
+      "question": "【1-3】频响函数分析基础",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "manual",
+        "unclassified",
+        "lecture"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": 1.0,
+      "ranks": [
+        1
+      ],
+      "group_labels": [
+        "手册#96"
+      ],
+      "group_hits": "手册#96:1",
+      "top": "手册#96 p1 ",
+      "chunks": 3,
+      "latency_ms": 487,
+      "error": "",
+      "no_answer": false,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 1,
+      "local_reason": "",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": false,
+      "concept_missing": false
+    },
+    {
+      "id": "q34",
+      "question": "郑州美食推荐",
+      "scope": {
+        "mode": "all"
+      },
+      "tags": [
+        "no_answer",
+        "out_of_kb"
+      ],
+      "pass5": true,
+      "pass10": true,
+      "mrr": null,
+      "ranks": [],
+      "group_labels": [],
+      "group_hits": "—",
+      "top": "笔记 HTML.md 语义超文本标记语言 / WAI-ARIA、角色与属性",
+      "chunks": 1,
+      "latency_ms": 450,
+      "error": "",
+      "no_answer": true,
+      "require_all": false,
+      "min_distinct_manuals": 0,
+      "distinct_manuals": 0,
+      "local_reason": "weak_hit",
+      "local_focus": [],
+      "off_topic": false,
+      "weak_hit": true,
+      "concept_missing": false
+    }
+  ]
+}
