@@ -251,6 +251,25 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v19 完成（检索日志增加 trace_json：完整检索轨迹）")
 
+    if 20 not in applied:
+        # 手册归档（2026-12-09，08 文档阶段 A 第 3 项）：下架的旧手册与导入残片不再参与问答。
+        # 为什么不复用一个 `status` 取值：`manual.status` 有 CHECK 约束，只允许
+        # discovered/queue/parsing/rebuilding/ready/failed/update/invalid，它是**解析生命周期**；
+        # 而「归档」是正交的业务状态——一本解析完好的 ready 手册将来也可能被下架。
+        # 塞进 status 会让两者互相覆盖（归档一本 failed 的手册就丢掉失败原因），
+        # SQLite 又改不了 CHECK 约束（要重建整表）。所以单开一列，NULL = 未归档。
+        # 检索侧排除见 rag_service._exclude_archived；台账订正见 scripts/manual_ledger.py。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(manual)")}
+        if "archived_at" not in cols:
+            conn.execute("ALTER TABLE manual ADD COLUMN archived_at TEXT")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(20, 'manual_archive', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v20 完成（manual.archived_at：手册归档维度）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。

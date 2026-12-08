@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS manual (
     dim            INTEGER,
     last_parsed_at TEXT,
     error          TEXT,
-    updated_at     TEXT NOT NULL
+    updated_at     TEXT NOT NULL,
+    archived_at    TEXT                            -- 非空=已归档（下架，不参与问答，v20）
 );
 CREATE INDEX IF NOT EXISTS idx_manual_status ON manual (status);
 CREATE INDEX IF NOT EXISTS idx_manual_brand  ON manual (brand);

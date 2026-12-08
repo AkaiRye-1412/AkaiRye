@@ -39,7 +39,7 @@ const rootPath = ref('')
 const loading = ref(false)
 const loadError = ref('')
 const rootMissing = ref(false)
-const filter = ref<'' | 'ready' | 'unindexed' | 'processing' | 'error'>('')
+const filter = ref<'' | 'ready' | 'unindexed' | 'processing' | 'error' | 'archived'>('')
 const brands = ref<string[]>([])
 /** 品牌筛选：''=全部，'__unknown__'=空品牌，其余为规范品牌名 */
 const brandFilter = ref('')
@@ -70,12 +70,13 @@ const STATUS: Record<PdfStatus, { label: string; cls: string }> = {
   invalid: { label: '已失效', cls: 'bad' },
 }
 
-const FILTERS: { key: '' | 'ready' | 'unindexed' | 'processing' | 'error'; label: string }[] = [
+const FILTERS: { key: '' | 'ready' | 'unindexed' | 'processing' | 'error' | 'archived'; label: string }[] = [
   { key: '', label: '全部' },
   { key: 'ready', label: '已入库' },
   { key: 'unindexed', label: '待入库' },
   { key: 'processing', label: '处理中' },
   { key: 'error', label: '异常' },
+  { key: 'archived', label: '已归档' },
 ]
 
 const GROUP_OF: Record<string, '' | 'ready' | 'unindexed' | 'processing' | 'error'> = {
@@ -89,14 +90,23 @@ const GROUP_OF: Record<string, '' | 'ready' | 'unindexed' | 'processing' | 'erro
   invalid: 'error',
 }
 
+/**
+ * 归组优先级：归档 > status。
+ * 归档是**正交**维度（迁移 v20，`manual.archived_at`），一本 ready 的手册下架后 status 仍是
+ * ready —— 若只看 status，它会显示成「已入库」并且混在「异常」筛选外，看不出已经不下架了。
+ */
+function groupOf(m: PdfManual) {
+  return m.archived_at ? 'archived' : GROUP_OF[m.status]
+}
+
 const all = computed<PdfManual[]>(() => groups.value.flatMap((g) => g.items))
 
 const counts = computed(() => {
-  const c = { '': all.value.length, ready: 0, unindexed: 0, processing: 0, error: 0 }
+  const c = { '': all.value.length, ready: 0, unindexed: 0, processing: 0, error: 0, archived: 0 }
   for (const m of all.value) {
     // 仅浏览的 PDF 不算「待入库」，否则手册页会显示一堆永远不会入库的文件
     if (m.scope === 'manual' && m.status === 'discovered') continue
-    const key = GROUP_OF[m.status]
+    const key = groupOf(m)
     if (key) c[key] += 1
   }
   return c
@@ -106,7 +116,7 @@ const filtered = computed(() => {
   return all.value.filter((m) => {
     if (filter.value) {
       if (m.scope === 'manual' && m.status === 'discovered') return false
-      if (GROUP_OF[m.status] !== filter.value) return false
+      if (groupOf(m) !== filter.value) return false
     }
     if (brandFilter.value === '__unknown__') {
       if (m.brand) return false
@@ -149,14 +159,19 @@ const pendingIds = computed(() =>
     .filter(
       (m) =>
         m.scope === 'kb' &&
+        !m.archived_at &&
         (m.status === 'discovered' || (m.status === 'failed' && !m.chunks)),
     )
     .map((m) => m.id),
 )
 
-/** 是否可入库：只有「数据库索引位置」内的 PDF 才允许（其余仅浏览） */
+/** 是否可入库：只有「数据库索引位置」内的 PDF 才允许（其余仅浏览，已归档的不再入库） */
 function canIngest(m: PdfManual) {
-  return m.scope === 'kb' && (m.status === 'discovered' || (m.status === 'failed' && !m.chunks))
+  return (
+    m.scope === 'kb' &&
+    !m.archived_at &&
+    (m.status === 'discovered' || (m.status === 'failed' && !m.chunks))
+  )
 }
 
 const pct = computed(() => {
@@ -173,6 +188,8 @@ const STAGE_LABEL: Record<string, string> = {
 }
 
 function statusOf(m: PdfManual) {
+  // 归档优先于 status：下架的手册不该再显示成「已入库」
+  if (m.archived_at) return { label: '已归档', cls: 'muted' }
   // 不在知识库资料目录内的 PDF：未入库状态对用户没有意义，直接标「仅浏览」
   if (m.scope === 'manual' && m.status === 'discovered') {
     return { label: '仅浏览', cls: 'muted' }
@@ -203,8 +220,8 @@ const autoOpened = ref(false)
 function signature(data: { total: number; groups: { name: string; items: PdfManual[] }[] }): string {
   return (
     `${data.total}|` +
-    data.groups
-      .map((g) => `${g.name}:${g.items.map((m) => `${m.id}/${m.status}/${m.chunks}/${m.brand || ''}`).join(',')}`)
+        data.groups
+      .map((g) => `${g.name}:${g.items.map((m) => `${m.id}/${m.status}/${m.chunks}/${m.brand || ''}/${m.archived_at ? 'A' : ''}`).join(',')}`)
       .join('|')
   )
 }
@@ -453,8 +470,9 @@ function openManual(m: PdfManual, page = 1) {
 function autoOpenFirst() {
   if (!props.split || autoOpened.value || viewer.value) return
   if (route.query.manual) return
-  // 跳过已失效（磁盘文件被删）的条目，否则自动打开会撞 404
-  const first = all.value.find((m) => m.status !== 'invalid')
+  // 跳过已失效（磁盘文件被删）与已归档（下架）的条目：前者自动打开会撞 404，
+  // 后者是清理后留下的台账，不该成为用户进页面看到的第一本
+  const first = all.value.find((m) => m.status !== 'invalid' && !m.archived_at)
   if (!first) return
   autoOpened.value = true
   openManual(first, 1)
@@ -726,7 +744,7 @@ onUnmounted(() => {
               v-for="m in g.items"
               :key="m.path"
               class="pdf-row"
-              :class="{ off: m.status === 'invalid', active: viewer?.id === m.id }"
+              :class="{ off: m.status === 'invalid' || !!m.archived_at, active: viewer?.id === m.id }"
               @click="openManual(m)"
             >
               <div class="pr-main">

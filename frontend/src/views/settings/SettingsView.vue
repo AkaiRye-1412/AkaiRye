@@ -1085,6 +1085,21 @@ const indexPct = computed(() => {
   if (!p?.total) return indexRunning.value ? 8 : 0
   return Math.min(100, Math.round((p.done / p.total) * 100))
 })
+
+// 手册台账健康度（2026-12-09）。此前「索引健康」在界面上无法自查：42 本手册里有 6 本
+// 异常，`manuals` 只数 ready，剩下的完全看不见，只能去查库。四项都取不到时退化为 0，
+// 老后端返回的 stats 没有这些字段也不会渲染成 undefined。
+const manualReady = computed(() => kbStats.value?.manuals ?? 0)
+const manualTotal = computed(() => kbStats.value?.manuals_total ?? 0)
+/** 需要人看一眼的本数：failed / invalid / update（parsing、queue 是在跑，不算异常） */
+const manualAbnormal = computed(() => {
+  const s = kbStats.value?.manuals_by_status
+  if (!s) return 0
+  return (s.failed ?? 0) + (s.invalid ?? 0) + (s.update ?? 0)
+})
+const manualUnclassified = computed(() => kbStats.value?.manuals_unclassified ?? 0)
+const manualDuplicate = computed(() => kbStats.value?.manuals_duplicate ?? 0)
+const manualArchived = computed(() => kbStats.value?.manuals_archived ?? 0)
 </script>
 
 <template>
@@ -2019,6 +2034,43 @@ const indexPct = computed(() => {
             </div>
             <div class="ip-bar"><i :style="{ width: indexPct + '%' }" /></div>
           </div>
+
+          <!-- 手册台账健康度：只报「需要你决定」的数字。异常项仅在非 0 时出现，
+               正常态是一行安静的文字，不占用额外版面（2026-12-09，08 文档阶段 A 第 3 项）。 -->
+          <div class="index-line ledger-line">
+            <span class="il-item" title="可用手册 = 解析完成且在「数据库索引位置」内的本数 / 未归档总数">
+              <b>{{ manualReady }}<em>/{{ manualTotal }}</em></b>
+              手册可用
+            </span>
+            <span
+              v-if="manualAbnormal"
+              class="il-item warn"
+              title="解析失败或文件已失效（failed / invalid / update），这批手册不会被检索到"
+            >
+              <b>{{ manualAbnormal }}</b>解析异常
+            </span>
+            <span
+              v-if="manualUnclassified"
+              class="il-item warn"
+              title="品牌按资料所在文件夹名自动识别；非 0 通常说明文件不在索引根的子目录里，品牌检索会漏掉它们"
+            >
+              <b>{{ manualUnclassified }}</b>品牌未识别
+            </span>
+            <span
+              v-if="manualDuplicate"
+              class="il-item warn"
+              title="同名手册重复入库（如 STX 与其改名副本），会白占检索名额，可按 backend/scripts/manual_ledger.py 订正"
+            >
+              <b>{{ manualDuplicate }}</b>同名重复
+            </span>
+            <span
+              v-if="manualArchived"
+              class="il-item muted"
+              title="已下架，数据保留但不参与任何范围的问答；解除归档用 backend/scripts/manual_ledger.py --unarchive"
+            >
+              <b>{{ manualArchived }}</b>已归档
+            </span>
+          </div>
         </div>
       </section>
 
@@ -2522,6 +2574,12 @@ p.cfg-hint { margin: 0; }
 }
 .index-line b em { font-style: normal; font-size: 10px; font-weight: 500; color: var(--muted); }
 .index-line .il-btn { margin-left: auto; height: 26px; }
+/* 手册台账行：用虚线跟上一条统计分开——两行都是 10.5px 的辅助信息，
+   靠线区分「索引规模有多大」和「台账干不干净」两件事。
+   异常色走 --amber-ink（深浅两套皮肤各自定义过，别写死 hex）。 */
+.ledger-line { margin-top: 2px; padding-top: 8px; border-top-style: dashed; }
+.ledger-line .warn b { color: var(--amber-ink); }
+.ledger-line .muted b { color: var(--muted); font-weight: 560; }
 
 /* ---------------- 背景图片 ---------------- */
 .wp-strip {

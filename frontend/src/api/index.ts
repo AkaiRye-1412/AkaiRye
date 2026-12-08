@@ -578,6 +578,8 @@ export interface PdfManual {
   dim: number | null
   last_parsed_at: string | null
   updated_at: string
+  /** 非空 = 已归档（下架，不参与任何范围的问答）。与 status 正交：ready 的手册也能被归档 */
+  archived_at?: string | null
 }
 
 export interface PdfTree {
@@ -682,6 +684,16 @@ export interface KbStats {
   notes: number
   notes_by_status: { ready: number; pending: number; failed: number; excluded: number; unindexed: number }
   manuals: number
+  /** 未归档且在索引根内的手册总数（= manuals_by_status 各项之和） */
+  manuals_total: number
+  /** 按解析状态分组，不含已归档；键是后端状态名，前端须按可能出现的键兜底 */
+  manuals_by_status: Record<string, number>
+  /** 品牌未识别的手册数（按文件夹规则应能自动打上，非 0 说明文件不在索引根子目录里） */
+  manuals_unclassified: number
+  /** 同名重复「多出来的行数」（可直接清掉的台账条数） */
+  manuals_duplicate: number
+  /** 已归档手册数（下架，不参与任何范围的问答） */
+  manuals_archived: number
   chunks: number
   vector_model: { model_id: string | null; dim: number | null }
   indexing: IndexProgress

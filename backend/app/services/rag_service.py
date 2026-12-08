@@ -458,6 +458,39 @@ def _scope_predicate(conn, scope: dict) -> object:
     return pred
 
 
+def _exclude_archived(conn, pred):
+    """把「已归档手册」的块从所有检索路上一律排除。
+
+    为什么包在谓词外面，而不是改 `_scope_predicate` 的六个返回分支、也不在六条 SQL 里
+    各加一个 JOIN：融合阶段（`retrieve` 里 `for chunk in ranked: if not pred(chunk)`）
+    对**每一路**候选都调这个谓词——FTS 主路/扩展、向量主路/扩展、命令名、catalog、
+    目录字面、章节向量，全部经过它。包一层就一次做全，以后新加的路也自动被排除，
+    不会像品牌回退那样出现「`_scope_manuals` 改了、块级谓词没改」的漏改。
+    笔记块 `manual_id` 为 NULL，不受影响。
+
+    归档语义（2026-12-09 与用户确认）：归档 = 下架，**任何范围都不再参与问答**。
+    要比对旧版内容就先解除归档，不做「显式打开某本时例外」的特例——那会让
+    「已归档」在不同入口表现不一致。归档记在 `manual.archived_at`（迁移 v20），
+    不占用 `status`：那是解析生命周期，两者互不覆盖。
+    """
+    ids = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM manual WHERE archived_at IS NOT NULL"
+        ).fetchall()
+    }
+    if not ids:
+        return pred   # 常态：一本都没归档，原样返回，零额外开销
+
+    def wrapped(chunk: dict) -> bool:
+        manual_id = chunk.get("manual_id")
+        if manual_id is not None and manual_id in ids:
+            return False
+        return pred(chunk)
+
+    return wrapped
+
+
 def _scope_is_all(scope: dict) -> bool:
     """范围是否「全库」。非全库时召回要过取——scope 过滤发生在召回之后。"""
     return (scope.get("mode") or "all") == "all"
@@ -2035,7 +2068,8 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             "top_n": params["rerank_top_n"],
             "keep": params["rerank_keep"],
         }
-    pred = _scope_predicate(conn, scope)
+    # 已归档手册（下架的旧手册、导入残片）不参与任何范围的问答：见 _exclude_archived
+    pred = _exclude_archived(conn, _scope_predicate(conn, scope))
     # 省略式追问（「详细介绍下 ACS 的」「增量式介绍下」）本身立不住主题：把上一轮提问
     # 拼回来再检索。本轮自己带命令名（`PEG_I`）时不拼——用户明确换了对象，以本轮为准。
     search_q = question

@@ -8,6 +8,7 @@ M3 一期（笔记侧）契约要点：
 - 展示字段：display_name（相对所属根目录的路径）+ group（归属分组），前端不必解析绝对路径。
 """
 
+from collections import Counter
 from pathlib import Path
 from sqlite3 import Connection
 import logging
@@ -207,32 +208,64 @@ def autofill(conn: Connection = Depends(get_db)) -> dict:
 
 @router.get("/stats")
 def stats(conn: Connection = Depends(get_db)) -> dict:
-    """笔记数/手册数/切块总数/向量模型标识与维度（R4）+ 索引任务进度 + 最近索引时间。"""
-    chunk_count = conn.execute("SELECT COUNT(*) c FROM chunk WHERE status='ready'").fetchone()["c"]
+    """笔记数/手册数/切块总数/向量模型标识与维度（R4）+ 索引任务进度 + 最近索引时间。
+
+    2026-12-09 增加**手册台账健康度**（08 文档阶段 A 第 3 项）：旧版只给 `manuals`
+    （= status='ready' 且在索引根内的本数），42 本库里 6 本异常完全看不见——
+    「索引健康」这件事在界面上无法自查，只能去查库。
+
+    现在的口径：
+    - `manuals` 仍是「可用手册数」，与旧版完全一致（不会因为加字段而变数）；
+    - `manuals_by_status` / `manuals_total` / `manuals_unclassified` / `manuals_duplicate`
+      都**不含已归档**，四项可以互相加得通，不会像 status 与归档混算那样重复计数；
+    - `manuals_archived` 单列（归档是正交维度，见迁移 v20）；
+    - `chunks` 排除归档手册的块：否则「可用 0 本手册」却还数着它的块，台账自相矛盾。
+    """
+    chunk_count = conn.execute(
+        "SELECT COUNT(*) c FROM chunk ch WHERE ch.status='ready'"
+        "   AND NOT EXISTS (SELECT 1 FROM manual m"
+        "                    WHERE m.id = ch.manual_id AND m.archived_at IS NOT NULL)"
+    ).fetchone()["c"]
     note_count = conn.execute("SELECT COUNT(*) c FROM note_file").fetchone()["c"]
-    # 手册数只统计知识库范围内的 PDF（「数据库索引位置」内），手册页的浏览目录不计入
-    manual_count = sum(
-        1
-        for r in conn.execute("SELECT path FROM manual WHERE status='ready'").fetchall()
-        if pdf_scan.in_kb_roots(conn, Path(r["path"]))
-    )
+
+    # 手册台账：一次取全再聚合。手册数只统计知识库范围内的 PDF（「数据库索引位置」内），
+    # 手册页的浏览目录不计入——与旧版对 ready 本数的过滤口径保持同一条线。
+    rows = conn.execute(
+        "SELECT id, path, status, brand, name FROM manual WHERE archived_at IS NULL"
+    ).fetchall()
+    manuals = [dict(r) for r in rows if pdf_scan.in_kb_roots(conn, Path(r["path"]))]
+    by_status = dict(Counter(m["status"] for m in manuals))
+    manual_count = by_status.get("ready", 0)
+    unclassified = sum(1 for m in manuals if not m["brand"])
+    # 同名重复：同一份手册被重复入库（如 STX 与其改名副本）时会各占一行，
+    # 数「多出来的行数」而不是「涉及的组数」——它直接对应可以清掉几条台账。
+    duplicates = sum(n - 1 for n in Counter(m["name"] for m in manuals).values() if n > 1)
+    archived = conn.execute(
+        "SELECT COUNT(*) c FROM manual WHERE archived_at IS NOT NULL"
+    ).fetchone()["c"]
+
     # 向量模型口径：取最近一次入索引的块（换模型后立刻反映，而不是随机命中旧行）
     row = conn.execute(
         "SELECT model_id, dim FROM chunk WHERE model_id IS NOT NULL"
         " ORDER BY indexed_at DESC, id DESC LIMIT 1"
     ).fetchone()
 
-    by_status = {"ready": 0, "pending": 0, "failed": 0, "excluded": 0, "unindexed": 0}
+    by_status_note = {"ready": 0, "pending": 0, "failed": 0, "excluded": 0, "unindexed": 0}
     for r in conn.execute(
         "SELECT IFNULL(indexed_status,'unindexed') s, COUNT(*) n FROM note_file GROUP BY s"
     ):
-        by_status[r["s"]] = r["n"]
+        by_status_note[r["s"]] = r["n"]
 
     last = conn.execute("SELECT MAX(indexed_at) t FROM chunk").fetchone()["t"]
     return {
         "notes": note_count,
-        "notes_by_status": by_status,
+        "notes_by_status": by_status_note,
         "manuals": manual_count,
+        "manuals_total": len(manuals),
+        "manuals_by_status": by_status,
+        "manuals_unclassified": unclassified,
+        "manuals_duplicate": duplicates,
+        "manuals_archived": archived,
         "chunks": chunk_count,
         "vector_model": {"model_id": row["model_id"] if row else None, "dim": row["dim"] if row else None},
         "indexing": indexer.task_progress(),
