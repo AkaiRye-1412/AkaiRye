@@ -146,6 +146,17 @@ SECTION_VECTOR_PER_MANUAL = 1  # 同一本手册只取 1 节：定位用，多�
 # （无关问题实测 0.37~0.39，正常相关的黑话命中 0.42~0.48）
 SECV_WEAK_COS = 0.45
 
+# _rescue_toc 的前置门槛：精排低于此值的整页不插到最前（已送过精排且被判无关）。
+# 目录分高只说明标题像，必须再经精排确认一次才配抢排序；跨语言整页的底分约 0.05，
+# 所以取 0.05 作线（见 _rescue_toc docstring 的 q26 实例）。
+RESCUE_MIN_RERANK = 0.05
+
+# 讲义（培训教材）识别：名称为「【1-1】ACS单轴调试」这类编号教材，32 本全部以此开头。
+# 讲义讲的是通用方法论（回零方式、PEG、电子换相、Errors…），跨品牌提问同样适用，
+# 所以品牌回退时与未分类手册一起纳入（2026-12-08：讲义打上 ACS 品牌后，
+# 「Agito 飞拍怎么配置」再也够不着 #110/#111，品牌回退集 bf03 从 @5✓ 掉成 ✗）。
+LECTURE_SQL = "name LIKE '【%'"
+
 CONCEPT_TAIL = r"\s*(?:command|commands|method|methods|function|functions|variable|variables|指令|命令|变量|函数)"
 
 # 同会话并发防护（04 文档 3.10）：单进程单用户，set 足够
@@ -426,8 +437,14 @@ def _scope_predicate(conn, scope: dict) -> object:
                 brand = chunk.get("manual_brand")
                 if brand in brands:
                     return True
-                # 未分类手册：只有回退时才纳入；已打标品牌仍按精确匹配
-                return bool(include_unclassified and not brand)
+                # 未分类手册 + 讲义：只有回退时才纳入；已打标品牌仍按精确匹配。
+                # 讲义（名称以「【」开头的编号教材）虽然已归 ACS，讲的却是通用方法论，
+                # 「Agito 问飞拍」这种品牌内没有的问题只能靠它回答（bf03 实测）。
+                if include_unclassified and (
+                    not brand or (chunk.get("manual_name") or "").startswith("【")
+                ):
+                    return True
+                return False
             if set(chunk.get("note_brands") or []) & set(brands):
                 return True
             return branding.block_mentions(chunk.get("content") or "", brands)
@@ -1462,7 +1479,8 @@ def _scope_manuals(conn, scope: dict) -> list[int] | None:
         include_unclassified = bool(scope.get("include_unclassified"))
         sql = "SELECT id FROM manual WHERE brand IN (%s)" % ",".join("?" * len(brands))
         if include_unclassified:
-            sql += " OR brand IS NULL"
+            # 讲义一起纳入：它们是有品牌的通用教材，不是“未分类残留”
+            sql += " OR brand IS NULL OR " + LECTURE_SQL
         rows = conn.execute(sql, list(brands)).fetchall()
         return [r[0] for r in rows] or None
     return None
@@ -1840,6 +1858,15 @@ def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[di
     整页第一个出局，只剩碎片块进 prompt，模型只能答「只检索到标题，无法展开」。
     toc_score ≥1.5 表示标题按字面硬命中了这一节（见 toc_index.lookup 的 bare_hit），
     它是比精排更强的「这一节就是答案」的证据，不受精排分裁剪。
+
+    但「不受精排裁剪」只对**精排也认为相关**的整页成立（2026-12-08 修）：目录分只证明
+    「标题像」，证明不了「这一页有答案」。实测 q26「Buffer 程序如何执行」，目录路挑出
+    m89「程序执行」(目录 7.89 / 精排 0.0002)、m89「BuffPos」两页——三页精排都在 0.01 以下，
+    却整批插到 0.809 的正文块前面，Top1 变成一页精排判「无关」的内容；同一个问题里
+    真正标题就对上的 m106「Buffer程序如何开始执行？」被挤到第 7。
+    所以按 `RESCUE_MIN_RERANK` 分两档：达标的照旧插最前；不达标的只留 1 页垫在末尾
+    （保住召回@10，不让它抢排序）。阈值取 0.05 而不是更高——跨语言整页本来就落在
+    0.05~0.2（docstring 上面那个 `§2.6.3 MASTER` 正是 0.05），门槛抬高会把这条路废掉。
     """
     have = {c.get("id") for c in chunks}
     cands = [
@@ -1849,14 +1876,20 @@ def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[di
     ]
     # 按目录匹配分挑，不按精排分：这一路的意义就是绕开精排对整页的低估。
     cands.sort(key=lambda c: -float(c.get("toc_score") or 0))
-    extra = cands[:limit]
-    if not extra:
+
+    def _rerank_ok(c: dict) -> bool:
+        s = c.get("rerank_score")
+        return s is None or float(s) >= RESCUE_MIN_RERANK
+
+    strong = [c for c in cands if _rerank_ok(c)][:limit]
+    weak = [c for c in cands if not _rerank_ok(c)][:1]
+    if not strong and not weak:
         return chunks
     # 客户名命中的笔记块仍排最前：用户问的是「这家客户上次什么情况」，
     # 手册章节页是补充材料，不该把它挤到笔记前面去。
     head = [c for c in chunks if c.get("note_title_hit")]
     tail = [c for c in chunks if not c.get("note_title_hit")]
-    return head + extra + tail
+    return head + strong + tail + weak
 
 
 def _brand_term_missing(conn, question: str, chunks: list[dict]) -> bool:
@@ -1884,7 +1917,7 @@ def _brand_term_missing(conn, question: str, chunks: list[dict]) -> bool:
         row = conn.execute(
             "SELECT 1 FROM chunk_fts f JOIN chunk c ON c.id=f.chunk_id"
             " JOIN manual m ON m.id=c.manual_id"
-            " WHERE m.brand IS NULL AND chunk_fts MATCH ? LIMIT 1",
+            " WHERE (m.brand IS NULL OR m." + LECTURE_SQL + ") AND chunk_fts MATCH ? LIMIT 1",
             (expr,),
         ).fetchone()
     except Exception:  # noqa: BLE001 —— 探测失败按“不回退”处理
@@ -1920,7 +1953,7 @@ def _maybe_brand_fallback(conn, question: str, scope: dict, result: dict, *,
         return result
     try:
         has_unclassified = conn.execute(
-            "SELECT 1 FROM manual WHERE brand IS NULL LIMIT 1"
+            "SELECT 1 FROM manual WHERE brand IS NULL OR " + LECTURE_SQL + " LIMIT 1"
         ).fetchone() is not None
     except Exception:  # noqa: BLE001 —— 表缺失/锁冲突时保守不回退
         has_unclassified = False

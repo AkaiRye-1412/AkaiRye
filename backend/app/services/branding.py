@@ -119,6 +119,71 @@ def detect_brand(text: str, known: list[str] | None = None) -> str | None:
     return sorted(hits.items(), key=lambda kv: (-kv[1][1], _brand_order(kv[0])))[0][0]
 
 
+#: 目录名里跟品牌无关的后缀：「ACS资料」「高创手册」「Agito文档」都该只留品牌词
+_ROOT_SUFFIXES: tuple[str, ...] = (
+    "资料", "文档", "文件", "手册", "教程", "培训", "知识库", "汇总", "存档", "pdf",
+)
+
+
+def brand_from_dir_name(name: str, known: list[str] | None = None) -> str | None:
+    """按**文件夹名**判定品牌：`ACS资料` → ACS，`高创手册` → 高创。
+
+    为什么需要（2026-12-09 用户口径）：品牌不再由设置页维护，而是「数据库索引位置」
+    这个文件夹决定——`D:\\BaiduNetdiskDownload\\ACS资料` 下所有文档都算 ACS，
+    问 ACS 就只在这批文档里搜。
+
+    为什么不能只靠 detect_brand：扫描时喂给它的是**相对索引根的路径**（`rel`），
+    根名被剥掉了。文件直接摊在根下时 `rel` 只剩 `【2】程序编写资料/x.pdf`，
+    里面没有任何品牌词 → 判 NULL（那 24 本 ACS 讲义长期未分类就是这么来的）。
+    `detect_brand("acs资料")` 本身能判出 ACS（别名正则用 ASCII 前后界，不吃 CJK）。
+
+    匹配比 detect_brand 宽松（纯「包含」）：目录名少、且由用户自己命名，
+    宽松点能吃掉「ACS资料 / 高创手册 / Agito文档」这类写法；仍按别名长度加权，
+    避免 `asd` / `gt-` 这类短别名抢标。
+    """
+    if not name:
+        return None
+    base = re.split(r"[\\/]", str(name).strip().rstrip("\\/"))[-1]
+    if not base:
+        return None
+    text = _norm(base)
+    for suf in _ROOT_SUFFIXES:
+        if len(text) > len(suf) and text.endswith(suf):
+            text = text[: -len(suf)]
+    text = text.strip(" -_·[]()（）")
+    if not text:
+        return None
+    known = known or list(DEFAULT_BRANDS)
+    best: tuple[str, float] | None = None
+    for brand in known:
+        for alias in (brand, *BRAND_ALIASES.get(brand, ())):
+            a = _norm(alias)
+            if not a or a not in text:
+                continue
+            # 完全相等 > 包含；别名越长越可信（避免 asd / gt- 这类短别名抢标）
+            score = len(a) + (10.0 if a == text else 0.0)
+            if best is None or score > best[1]:
+                best = (brand, score)
+    return best[0] if best else None
+
+
+def brand_from_path_dirs(path: str, known: list[str] | None = None) -> str | None:
+    """从路径的**各层目录名**里找品牌，越靠近文件的目录优先。
+
+    `.../ACS资料/【2】程序编写资料/x.pdf` → ACS（父目录不含品牌，祖父目录含）。
+    只看目录、不看文件名：文件名归 detect_brand 管（型号/系列更准）。
+    """
+    if not path:
+        return None
+    parts = [p for p in re.split(r"[\\/]+", str(path).strip()) if p]
+    # 从最靠近文件的目录往上找
+    for seg in reversed(parts[:-1]):
+        hit = brand_from_dir_name(seg, known)
+        if hit:
+            return hit
+    return None
+
+
 def brands_in_text(text: str, known: list[str] | None = None) -> list[str]:
     """从问句里识别全部品牌，按命中强度排序（用于跨品牌问题同时检索）。"""
     hits = brand_hits(text, known)
@@ -218,7 +283,7 @@ def retag_all(conn: sqlite3.Connection) -> dict:
     ).fetchall()
     changes: list[dict] = []
     for row in rows:
-        new_brand = detect_brand(row["path"], known)
+        new_brand = detect_brand(row["path"], known) or brand_from_path_dirs(row["path"], known)
         if new_brand == row["brand"]:
             continue
         conn.execute(

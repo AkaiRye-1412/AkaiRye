@@ -206,7 +206,9 @@ def scan(conn, *, probe_new: bool = True) -> dict:
             rel = abs_path.relative_to(root).as_posix()
         except ValueError:
             rel = abs_path.name
-        brand = detect_brand(rel, known)
+        # 文件名/相对路径识别不出时，回落到「数据库索引位置」的文件夹名（ACS资料 → ACS）：
+        # 索引根本身就是品牌分界，文件平铺在根下时 rel 里根本没有品牌词。
+        brand = detect_brand(rel, known) or branding.brand_from_path_dirs(str(abs_path), known)
         name = abs_path.stem
 
         row = existing.get(key)

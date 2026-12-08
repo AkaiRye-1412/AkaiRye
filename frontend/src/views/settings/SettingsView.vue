@@ -17,7 +17,6 @@ import {
   reposApi,
   searchApi,
   wallpaperApi,
-  type Brand,
   type KbStats,
   type OllamaModel,
   type WallpaperItem,
@@ -217,7 +216,7 @@ const ROOT_GROUPS: {
     key: 'db_roots',
     label: '数据库索引位置',
     icon: 'database',
-    hint: '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。',
+    hint: '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。品牌按文件夹名自动识别，如「ACS资料」下的文档都算 ACS。',
     placeholder: 'D:\\KnowledgeBase',
   },
   {
@@ -491,7 +490,6 @@ const showEmbKey = ref(false)
 
 // ---- 页面数据 --------------------------------------------------------------
 
-const brands = ref<Brand[]>([])
 const kbStats = ref<KbStats | null>(null)
 const dbLoc = ref<{
   dir: string
@@ -507,8 +505,6 @@ const loading = ref(true)
 const saving = ref(false)
 const loadError = ref('')
 
-const newBrand = ref('')
-const addingBrand = ref(false)
 const indexing = ref(false)
 
 let indexTimer: number | null = null
@@ -809,7 +805,7 @@ async function loadPage() {
   loadError.value = ''
   try {
     await configStore.load()
-    await Promise.all([refreshDbLocation(), refreshBrands(), loadWallpapers()])
+    await Promise.all([refreshDbLocation(), loadWallpapers()])
     syncFromStore()
     if (embedding.mode === 'ollama') void loadOllamaModels(true)
     await refreshSide()
@@ -831,14 +827,6 @@ async function refreshDbLocation() {
 async function refreshSide() {
   const s = await Promise.allSettled([kbApi.stats()])
   if (s[0].status === 'fulfilled') kbStats.value = s[0].value
-}
-
-async function refreshBrands() {
-  try {
-    brands.value = await configApi.brands()
-  } catch {
-    brands.value = []
-  }
 }
 
 onMounted(loadPage)
@@ -926,7 +914,7 @@ async function saveAll() {
 
     // 以服务端返回为准重建表单（掩码密钥会被清掉，维度等读回）
     await configStore.load()
-    await Promise.all([refreshDbLocation(), refreshBrands()])
+    await refreshDbLocation()
     syncFromStore()
     await refreshSide()
 
@@ -1084,40 +1072,6 @@ function stopIndexPolling() {
 }
 
 onUnmounted(stopIndexPolling)
-
-// ---- 品牌 ------------------------------------------------------------------
-
-async function addBrand() {
-  const v = newBrand.value.trim()
-  if (!v) return
-  if (brands.value.some((b) => b.name === v)) {
-    ui.toast('warn', '品牌已存在')
-    return
-  }
-  try {
-    await configApi.addBrand(v)
-    newBrand.value = ''
-    addingBrand.value = false
-    await refreshBrands()
-    ui.toast('success', `已新增品牌「${v}」`)
-  } catch (e) {
-    ui.toast('error', `新增失败：${(e as Error).message}`)
-  }
-}
-
-async function toggleBrand(b: Brand) {
-  const next = !b.enabled
-  try {
-    await configApi.patchBrand(b.name, { enabled: next })
-    await refreshBrands()
-    ui.toast(
-      'success',
-      next ? `已启用「${b.name}」` : `已停用「${b.name}」（手册上的品牌标记仍保留）`,
-    )
-  } catch (e) {
-    ui.toast('error', `操作失败：${(e as Error).message}`)
-  }
-}
 
 // ---- 索引统计 --------------------------------------------------------------
 
@@ -2173,58 +2127,6 @@ const indexPct = computed(() => {
           <p class="field-help">
             缩略图按文件名排序；同名图片不会被覆盖（自动加 -1 / -2）。悬停缩略图，点左上角的垃圾桶可删除这张图。
             建议先把图压到 2560px 宽以内再放进来——背景图太大只会拖慢每次打开的速度。
-          </p>
-        </div>
-      </section>
-
-      <!-- ==================== 品牌枚举 ==================== -->
-      <section class="card cfg-card">
-        <header class="cfg-head">
-          <div class="cfg-ic green"><Icon name="book" :size="17" /></div>
-          <div class="cfg-head-text">
-            <h3>品牌枚举</h3>
-            <span>手册筛选与对比使用的固定品牌</span>
-          </div>
-          <span class="badge muted">{{ brands.filter((b) => b.enabled).length }} 个启用</span>
-        </header>
-        <div class="cfg-body">
-          <div class="chips">
-            <button
-              v-for="b in brands"
-              :key="b.name"
-              class="chip brand"
-              :class="{ off: !b.enabled }"
-              type="button"
-              :title="b.enabled ? '点击停用（筛选器中隐藏）' : '点击启用'"
-              @click="toggleBrand(b)"
-            >
-              <span class="chip-text">{{ b.name }}</span>
-              <span class="chip-state">{{ b.enabled ? '启用' : '停用' }}</span>
-            </button>
-            <span v-if="!brands.length && !addingBrand" class="chips-empty">
-              暂无品牌 · 从 PDF 手册解析时自动积累
-            </span>
-            <button
-              v-if="!addingBrand"
-              class="chip add"
-              type="button"
-              @click="addingBrand = true"
-            >
-              <Icon name="plus" :size="11" />新增品牌
-            </button>
-            <span v-else class="chip-input">
-              <input
-                v-model="newBrand"
-                class="input"
-                placeholder="品牌名称"
-                @keyup.enter="addBrand"
-                @keyup.esc="addingBrand = false"
-              />
-              <button class="btn primary sm" type="button" @click="addBrand">新增</button>
-            </span>
-          </div>
-          <p class="field-help">
-            使用固定枚举而非自由输入，避免「高创 / ADVANCED / 高创科技」这类命名分裂；新增与停用即时生效，停用不会清除已有手册的品牌标记。
           </p>
         </div>
       </section>

@@ -1051,7 +1051,9 @@ onUnmounted(() => {
               />
               <span>{{ b.name }}</span>
             </label>
-            <p v-if="!allBrands.length" class="brand-pop-tip">品牌枚举为空，请到设置页添加</p>
+            <p v-if="!allBrands.length" class="brand-pop-tip">
+              暂无可选品牌 · 品牌按资料所在文件夹自动识别
+            </p>
             <div class="brand-pop-act">
               <button class="btn sm ghost" @click="brandOpen = false">取消</button>
               <button class="btn sm primary" :disabled="brandSaving" @click="saveBrands">保存</button>

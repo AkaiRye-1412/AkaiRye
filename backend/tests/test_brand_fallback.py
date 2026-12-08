@@ -13,9 +13,11 @@ from app.services import rag_service
 
 def _fake_manual_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE manual (id INTEGER PRIMARY KEY, brand TEXT)")
-    conn.execute("INSERT INTO manual (id, brand) VALUES (4, 'ACS')")
-    conn.execute("INSERT INTO manual (id, brand) VALUES (109, NULL)")
+    # name 列是 2026-12-09 加的：回退候选不再只认 brand IS NULL，讲义（名称以「【」开头）
+    # 也要纳入，两个探测查询都会碰 name，缺列会直接 OperationalError。
+    conn.execute("CREATE TABLE manual (id INTEGER PRIMARY KEY, brand TEXT, name TEXT)")
+    conn.execute("INSERT INTO manual (id, brand, name) VALUES (4, 'ACS', 'ACSPL-Commands')")
+    conn.execute("INSERT INTO manual (id, brand, name) VALUES (109, NULL, 'Homing Methods')")
     return conn
 
 
