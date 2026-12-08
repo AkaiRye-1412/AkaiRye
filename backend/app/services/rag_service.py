@@ -3554,13 +3554,19 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 chunks = kept
 
             if weak_hit and not focus and not off_topic and web_chunks and not note_hit \
-                    and not _has_literal_evidence(chunks, question):
+                    and not _has_literal_evidence(chunks, question) \
+                    and _scope_is_all(scope):
                 # 库外话题（2026-12-07）：问题里没有设备/品牌线索（focus 为空），本地是
                 # 「沾边就进」——实测「郑州美食推荐」捞回 22 条 C#/Markdown/部署笔记。
                 # off_topic 要求 focus 非空、_drop_uncovered 要求术语组非空，都管不到这一类，
                 # 于是这些无关块会排在网络条目前面进 prompt：模型要么照着编程笔记答，
                 # 要么逐条声明「资料 [5] 出现了郑州，但不能作为依据」——白占 context。
                 # 有网络结果时整批丢掉，只留网络条目；没网络结果则原样保留（可能真沾边）。
+                #
+                # **只在全库范围清**（2026-12-09）：用户已经指定了范围，就不存在「库外话题」——
+                # 实测 q12「有什么问题」在「当前笔记 = 聚康-3D打印」下取到 2 段「新问题标题」，
+                # 精排 0.061 被判弱，联网拿回 10 条「什么问题都可以问我」这类页，随后本地那 2 段
+                # 被整批清掉：用户指着一篇笔记问「有什么问题」，最后答案全来自网络。
                 logger.info("库外话题：丢掉 %d 条无关本地片段，只用联网结果", len(chunks))
                 chunks = []
 
