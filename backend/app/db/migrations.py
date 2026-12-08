@@ -235,6 +235,22 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v18 完成（章节向量索引 manual_section）")
 
+    if 19 not in applied:
+        # 检索轨迹（2026-12-09，08 文档 4.1.3）：一次提问的完整决策链。
+        # catalog(11) 只记了「选哪几节」，回答不了「为什么这条排第一」——这一轮调检索
+        # 全靠临时 spy 脚本打桩才定位到 `_rescue_toc` 把精排 0.0 的整页顶到第一。
+        # 结构 v1 见 rag_service._trace_snapshot；写入失败不影响问答（best-effort）。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(rag_retrieval_log)")}
+        if "trace_json" not in cols:
+            conn.execute("ALTER TABLE rag_retrieval_log ADD COLUMN trace_json TEXT")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(19, 'retrieval_log_trace', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v19 完成（检索日志增加 trace_json：完整检索轨迹）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。

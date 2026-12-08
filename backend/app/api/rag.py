@@ -115,6 +115,26 @@ def get_citations(message_id: int, conn: Connection = Depends(get_db)) -> list[d
     return rag_service.citations_of_message(conn, message_id)
 
 
+@router.get("/traces")
+def list_traces(limit: int = 20, conn: Connection = Depends(get_db)) -> list[dict]:
+    """最近的检索记录（不含轨迹全文）。诊断流程：先在这里找到可疑的那条，再取详情。"""
+    return rag_service.list_traces(conn, limit=limit)
+
+
+@router.get("/traces/{message_id}")
+def get_trace(message_id: int, conn: Connection = Depends(get_db)) -> dict:
+    """单条回答的完整检索轨迹（08 文档 4.1.3）。
+
+    回答「这条为什么排第一 / 为什么没精排 / 为什么去联网 / 预算是被谁吃掉的」——
+    这些以前只能靠临时打桩改代码去抓。老数据（v19 之前）没有 trace，返回 trace=null。
+    """
+    result = rag_service.retrieval_trace(conn, message_id)
+    if result is None:
+        raise HTTPException(status_code=404,
+                            detail={"code": "not_found", "message": "该消息没有检索记录"})
+    return result
+
+
 class FeedbackBody(BaseModel):
     feedback: str | None = None  # up / down / null（null = 取消评价）
 

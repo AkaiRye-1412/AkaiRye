@@ -71,6 +71,16 @@ def test_migration_creates_table(app_client):
         conn.close()
 
 
+def test_migration_v19_adds_trace_column_idempotent(conn):
+    """v19 加 trace_json 列；重复执行迁移不能报错（用户每次启动都会跑一遍）。"""
+    from app.db.migrations import apply_migrations
+
+    apply_migrations(conn)
+    apply_migrations(conn)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(rag_retrieval_log)")]
+    assert cols.count("trace_json") == 1
+
+
 def test_log_retrieval_records_trace(conn):
     mid = _new_answer(conn)
     assert rag_service.log_retrieval(conn, mid, 1, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]},
@@ -107,6 +117,77 @@ def test_log_retrieval_upserts_same_message(conn):
     assert len(rows) == 1
     assert rows[0]["question"] == "q2"
     assert rows[0]["elapsed_ms"] == 200
+
+
+def test_trace_json_roundtrip(conn):
+    """轨迹整份落库并能原样取回（trace v1）。"""
+    mid = _new_answer(conn)
+    trace = {
+        "version": 1,
+        "query": {"raw": "位置触发怎么配置", "search_q": "位置触发", "expanded": ["PEG"]},
+        "routes": [{"name": "fts_main", "candidates": 50, "in_scope": 50, "ms": 3},
+                   {"name": "section_vector", "candidates": 6, "in_scope": 6, "ms": 3019}],
+        "fusion": {"merged": 80, "rrf_weights": {"fts_main": 1.0}},
+        "rerank": {"enabled": True, "input": 20, "keep": 10, "top_scores": [0.149]},
+        "backfill": {"siblings": 0, "section": 6},
+        "timings_ms": {"total": 12000},
+        "total_ms": 12000,
+    }
+    assert rag_service.log_retrieval(conn, mid, 1, "位置触发怎么配置", {}, _result(trace=trace), 12000)
+    got = rag_service.retrieval_trace(conn, mid)
+    assert got["question"] == "位置触发怎么配置"
+    assert got["trace"]["version"] == 1
+    # 候选数与「范围内数」要分开存：只记候选数看不出「召回了但全在范围外」
+    assert got["trace"]["routes"][1] == {"name": "section_vector", "candidates": 6,
+                                         "in_scope": 6, "ms": 3019}
+    assert got["trace"]["rerank"]["top_scores"] == [0.149]
+    assert got["chunk_ids"] == [10861, 10895]      # 旧字段仍然可读
+
+
+def test_update_retrieval_trace_merges_later_phases(conn):
+    """检索之后才知道的那几段（联网/无命中原因）要能补写进同一行。"""
+    mid = _new_answer(conn)
+    rag_service.log_retrieval(conn, mid, 1, "q", {}, _result(trace={"version": 1}), 10)
+    trace = rag_service.retrieval_trace(conn, mid)["trace"]
+    trace["web"] = {"enabled": True, "query": "q", "triggered": True, "count": 5, "ms": 800}
+    trace["no_hit_reason"] = "local_and_web_empty"
+    assert rag_service.update_retrieval_trace(conn, mid, trace) is True
+
+    got = rag_service.retrieval_trace(conn, mid)["trace"]
+    assert got["web"]["count"] == 5
+    assert got["no_hit_reason"] == "local_and_web_empty"
+    assert got["version"] == 1                    # 补写是整份替换，不是只写新字段
+
+
+def test_retrieval_trace_without_log_row(conn):
+    assert rag_service.retrieval_trace(conn, 999999) is None
+
+
+def test_retrieval_trace_handles_legacy_row(conn):
+    """v19 之前的老样本 trace_json 为 NULL：仍要能返回（chunk_ids 还有用），不能 500。"""
+    mid = _new_answer(conn)
+    rag_service.log_retrieval(conn, mid, 1, "老问题", {}, _result(), 100)
+    conn.execute("UPDATE rag_retrieval_log SET trace_json=NULL WHERE message_id=?", (mid,))
+    conn.commit()
+    got = rag_service.retrieval_trace(conn, mid)
+    assert got is not None and got["trace"] is None
+    assert got["chunk_count"] == 2
+
+
+def test_trace_endpoints(app_client, conn):
+    mid = _new_answer(conn)
+    rag_service.log_retrieval(conn, mid, 1, "q", {}, _result(trace={"version": 1}), 10)
+
+    detail = app_client.get(f"/api/rag/traces/{mid}")
+    assert detail.status_code == 200
+    assert detail.json()["trace"]["version"] == 1
+
+    lst = app_client.get("/api/rag/traces?limit=5").json()
+    mine = [r for r in lst if r["message_id"] == mid]
+    assert mine and mine[0]["has_trace"] == 1
+    assert "trace" not in mine[0]                 # 列表不返回全文，避免一次拉几 MB
+
+    assert app_client.get("/api/rag/traces/999999").status_code == 404
 
 
 def test_feedback_roundtrip_and_clear(conn):
@@ -196,4 +277,13 @@ def test_ask_writes_retrieval_log(app_client, conn, monkeypatch):
     scope = json.loads(row["scope_json"])
     assert scope.get("mode") == "brand" and "ACS" in (scope.get("brands") or [])
     assert row["elapsed_ms"] is not None and row["elapsed_ms"] >= 0
+
+    # 轨迹要一路写到「联网判定」之后：只看 retrieve() 返回的那一刻，
+    # 无法解释「为什么去联网」「为什么答未找到」——这两件事都在 worker 里决定。
+    trace = json.loads(row["trace_json"]) if row["trace_json"] else None
+    assert trace is not None, "提问后应写入检索轨迹"
+    assert trace["version"] == 1
+    assert set(trace["gates"]) == {"off_topic", "weak_hit", "concept_missing", "note_hit"}
+    assert trace["web"]["query"] is not None or trace["web"]["triggered"] is False
+    assert trace["no_hit_reason"] == "local_and_web_empty"
 
