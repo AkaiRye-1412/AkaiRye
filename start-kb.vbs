@@ -1,28 +1,53 @@
 ' ============================================================
-'  AkaiRye 售后工作台 —— 静默启动（不弹控制台窗口）
-'  实际逻辑在 start-kb.bat，语言固定为英文以免编码问题
-'  双击本文件即启动；放进 shell:startup 即开机自启
-'  （复制本文件本身、或放它的快捷方式，两种都可用）
+'  AkaiRye workbench - silent launcher (no console window)
+'  Real logic lives in start-kb.bat
+'  Double-click to start; put a COPY of this file (or a shortcut
+'  to it) into shell:startup for auto-start. Both work.
+'  NOTE: keep this file ASCII-only, non-ASCII comments get
+'        misparsed by wscript under the zh-CN code page.
 ' ============================================================
 Option Explicit
 
-Dim sh, fso, root, bat
+Dim sh, fso, root, bat, try, envRoot, i
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 
+' 1) next to this file - the normal case (run from the project dir)
 root = fso.GetParentFolderName(WScript.ScriptFullName)
-bat = root & "\start-kb.bat"
+bat = ""
 
-' 同目录找不到 start-kb.bat 时，回退到项目绝对路径。
-' 用途：本文件被直接复制进 shell:startup 后，同目录里没有 bat，
-' 靠这一行仍能启动，不必另建快捷方式。
-' 项目搬家（改名/换盘）后，需同步改这里的路径，否则会报找不到启动脚本。
-If Not fso.FileExists(bat) Then
-  bat = "E:\项目开发\AkaiRye\AkaiRye\start-kb.bat"
+' 2) AKAI_ROOT environment variable, if the user ever sets one
+On Error Resume Next
+envRoot = sh.Environment("PROCESS")("AKAI_ROOT")
+On Error GoTo 0
+
+' 3) hardcoded project root - the fallback that makes a copy placed
+'    in shell:startup still work (the startup folder has no bat).
+'    UPDATE THIS LINE when the project moves to another folder/disk.
+try = Array( _
+  root & "\start-kb.bat", _
+  "E:\project\AkaiRye\AkaiRye\start-kb.bat" _
+)
+
+For i = 0 To UBound(try)
+  If bat = "" Then
+    If fso.FileExists(try(i)) Then bat = try(i)
+  End If
+Next
+
+If bat = "" Then
+  If envRoot <> "" Then
+    If fso.FileExists(envRoot & "\start-kb.bat") Then bat = envRoot & "\start-kb.bat"
+  End If
 End If
 
-If Not fso.FileExists(bat) Then
-  MsgBox "Launcher not found: " & bat, 16, "AkaiRye"
+If bat = "" Then
+  MsgBox "Launcher not found." & vbCrLf & vbCrLf & _
+         "Looked for start-kb.bat in:" & vbCrLf & _
+         "  " & root & vbCrLf & _
+         "  E:\project\AkaiRye\AkaiRye" & vbCrLf & vbCrLf & _
+         "If the project was moved, edit line ~30 of:" & vbCrLf & _
+         "  " & WScript.ScriptFullName, 16, "AkaiRye"
   WScript.Quit 1
 End If
 
