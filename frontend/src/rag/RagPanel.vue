@@ -1042,7 +1042,7 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 .trace-box {
   margin-top: 7px;
   padding: 8px 10px;
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--glass-3);
   font-size: 11.5px;
