@@ -293,11 +293,14 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     out["rerank_enabled"] = _flag(raw.get("rerank_enabled"), False)
     # reranker 模型路径：字符串，不去数字钳制
     out["rerank_model_path"] = str(raw.get("rerank_model_path") or "").strip()
-    # 跨语言扩展开关（2026-12-02）：默认都开——关掉等于放弃「中文问英文手册」
-    out["cross_lingual_expand"] = _flag(raw.get("cross_lingual_expand"), True)
-    out["expand_llm_fallback"] = _flag(raw.get("expand_llm_fallback"), True)
-    out["catalog_expand"] = _flag(raw.get("catalog_expand"), True)
-    out["catalog_llm"] = _flag(raw.get("catalog_llm"), True)
+    # 跨语言扩展 / 术语表 LLM 兜底 / 目录映射（2026-12-09）：设置页里这四个开关**已整块删除**
+    # （用户要求），改成代码里固定开启。历史配置里可能还留着 false（早期调试留下的），这里直接
+    # 忽略——界面上没有开关、行为却悄悄少掉几路召回，比留一个没人看得懂的开关更危险。
+    # 评测脚本（`eval_retrieval._prepare_profile`）是在本函数**之后**覆盖的，仍可关掉做对照。
+    out["cross_lingual_expand"] = True
+    out["expand_llm_fallback"] = True
+    out["catalog_expand"] = True
+    out["catalog_llm"] = True
     # 按节回填（2026-12-06）：默认开，只在专题问题上生效（见 rag_service._is_topical）
     out["section_expand"] = _flag(raw.get("section_expand"), True)
     out["page_backfill"] = _flag(raw.get("page_backfill"), True)
