@@ -2079,6 +2079,15 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         search_q = f"{history_hint.strip()} {question.strip()}"
         qualifier = _qualifier(question)
         logger.info("省略式追问，继承上一轮主题：%r → %r", question, search_q)
+    # 售后笔记的表头同义词（2026-12-09）：用户照着自己写的表头问「问题描述」，
+    # 而笔记小节名是「现象」；「解决」对应的是「排查步骤」。表头是用户自己的叫法，
+    # 库里存的是另一个词，字面查必 0 命中（笔记小节路只在「当前笔记/项目」范围里现算，
+    # 全库问「问题描述」时没有任何一路能撞上）。这里只做**追加**、不改原句：
+    # 原词命中什么照旧，同义词多给一次机会。
+    alias = _header_alias(question)
+    if alias:
+        search_q = f"{search_q} {alias}"
+        logger.info("表头同义词：%r → 追加 %r", question, alias)
     focus = _focus_query(search_q, conn)   # 检索用查询：命令名优先，剥掉「怎么用」这类指令文字
     # 精排查询保留限定语：「peg」→「peg 增量式」。只拿 `peg` 去精排时，任何含 PEG 的段落
     # 分数都很高，5.7.2.3 EnablePEG（C# 结构函数）会压过 2.4.5 PEG_I（增量 PEG 参数）——
@@ -2709,23 +2718,45 @@ def _load_history(conn, session_id: int, before_id: int, limit: int | None = Non
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
 def _coverage_ratio(chunks: list[dict], question: str) -> float:
     """问题实词在片段里的加权覆盖率（0~1）。
 
     词表复用 `toc_index._tokens`：去掉「怎么/如何/参数」这类问句骨架，中文按 2-gram 拆，
     再补术语表的英文词（「回零」→ homing），品牌词剔掉（手册里到处都是，没区分度）。
     做不到分词，但判断「这段话跟问题沾不沾边」够用。
+
+    **按语言分组取最大值**（2026-12-09）：术语表扩出来的英文词（权重 1.8）只是同一个
+    概念的另一种写法，不是用户新提的要求，和前一条一起算进同一个分母会互相拖累——
+    中文笔记命中的是中文侧，英文扩写一个都撞不上，于是「命中得很准」反而被自己拖到线下。
+    实测「松下a6l编码器报警代码是多少」对一条完全对题的中文笔记覆盖率只有 **0.328**
+    （< `WEAK_COVER_RATIO` 0.34），两轮问答各白跑一次联网，答案一个字都没变。
+    反过来英文手册 + 中文问句，只有英文侧（含扩写）能命中字面。两侧各算各的、取较大值，
+    两种语言都还原成「说的是不是同一件事」。
+
+    品牌词不进分母：`acs` 这种词在任何一本 ACS 手册里都命中，算进去等于白送覆盖率
+    （问「ACS 有什么产品」靠一个品牌词就能凑出满分）。
     """
-    words = toc_index._tokens(question or "")
+    words = toc_index._tokens(question or "", set(toc_index._BRAND_WORDS))
     if not words:
         return 1.0          # 问题里没有可用实词 → 不据此判弱（保守）
     blob = " ".join(
         f"{c.get('content') or ''} {c.get('title_path') or ''} {c.get('manual_name') or ''}"
         for c in chunks
     ).lower()
-    total = sum(words.values())
-    hit = sum(w for t, w in words.items() if str(t).lower() in blob)
-    return (hit / total) if total else 1.0
+    groups: dict[bool, dict[str, float]] = {True: {}, False: {}}
+    for t, w in words.items():
+        groups[bool(_CJK_RE.search(str(t)))][t] = w
+    best = 0.0
+    for ws in groups.values():
+        total = sum(ws.values())
+        if not total:
+            continue
+        hit = sum(w for t, w in ws.items() if str(t).lower() in blob)
+        best = max(best, hit / total)
+    return best
 
 
 # 泛词不进字面证据表（2026-12-08）：这些词在几乎每篇笔记/每本手册里都有，
@@ -2757,6 +2788,55 @@ def _literal_term(question: str) -> str:
     return "" if term in _LITERAL_STOP else term
 
 
+_NO_CONTENT_RE = re.compile(
+    r"什么样|啥|什么|问题|描述|情况|现象|怎样|怎么|如何|哪些|哪个|多少|是否|"
+    r"介绍|说明|一下|详细|具体|请|帮我|说说|看看|有没有|有什么|"
+    r"这|那|个|该|可以|能|是|的|了|吗|呢|吧|啊|呀"
+)
+
+
+_HEADER_ALIASES = {
+    # 表头（用户自己的叫法）→ 笔记里实际的小节名
+    "问题描述": "现象",
+    "问题现象": "现象",
+    "客户描述": "现象",
+    "解决方法": "处理 排查步骤",
+    "解决方案": "处理 排查步骤",
+    "排查过程": "排查步骤",
+    "处理结果": "处理 结论",
+}
+
+
+def _header_alias(question: str) -> str:
+    """问题里出现的表头词 → 笔记里对应的小节名（空格分隔，可能多个）。"""
+    q = question or ""
+    for key, alias in _HEADER_ALIASES.items():
+        if key in q:
+            return alias
+    return ""
+
+
+def _no_content_words(question: str) -> bool:
+    """问句里是不是「一个能拿去检索的实词都没有」（2026-12-09）。
+
+    售后对话里真实出现过的两句：「什么问题」「问题描述」。这类问句没有主语也没有现象，
+    数据库里**必然** 0 命中——不是资料缺，是问题没说完。旧行为是「没命中就联网」，
+    于是拿着原句去搜，拿回来的是词典释义和问答平台的「什么问题都可以问我」，
+    模型再照着网页答一遍，比直接反问更浪费用户时间。
+
+    只判断「剥掉问句骨架后还剩什么」：剩 ≥2 个汉字（回零/飞拍/换相）、或英文标识符
+    （E_TYPE）、或两位以上数字（3314）就算有内容。ACS 这类品牌词剥掉——单靠品牌词
+    构不成问题（「ACS 什么问题」仍然该反问）。
+    """
+    text = branding.strip_brand_names(question or "")
+    rest = _NO_CONTENT_RE.sub("", text)
+    if len(re.findall(r"[\u4e00-\u9fff]", rest)) >= 2:
+        return False
+    if re.search(r"[A-Za-z]{3,}|\d{2,}", rest):
+        return False
+    return True
+
+
 def _literal_hits(chunks: list[dict], question: str) -> list[dict]:
     """正文里**字面写着**问题那个词的片段。
 
@@ -2785,7 +2865,8 @@ def _has_literal_evidence(chunks: list[dict], question: str) -> bool:
     return len(hits) >= 2 or any(c.get("note_path") for c in hits)
 
 
-def _weak_hit(chunks: list[dict], result: dict, question: str = "") -> bool:
+def _weak_hit(chunks: list[dict], result: dict, question: str = "",
+              device_covered: bool = False) -> bool:
     """本地命中了、但证据弱到说明不了问题（库里有这个品牌，只是没这条内容）。
 
     目录映射（catalog）命中的块分数天然偏低（跨语言 0.2~0.6），它们是「按语义猜到的
@@ -2795,6 +2876,13 @@ def _weak_hit(chunks: list[dict], result: dict, question: str = "") -> bool:
     开 reranker 时沿用精排分阈值。**关 reranker 时不再直接放行**（2026-12-07）：
     精排分不存在，但向量余弦和问题实词覆盖率还在，用双闸判——两闸同时成立才算弱，
     否则「库外问题」这一整类永远触发不了联网，模型只能拿无关笔记硬答。
+
+    `device_covered`（2026-12-09）：本轮是省略式追问（「检测编码器位置反了，报警是什么」），
+    设备名是上一轮带过来的，而本地片段**确实在讲这台设备**。这时覆盖率天然测不准——
+    问题里没有主语，片段与问题只在「编码器 / 报警」上相交，实测 0.24 落在 0.34 线下，
+    于是同一轮问题被送去联网、拿回来的内容和本地那条一模一样。
+    设备对上了就别再拿「问题实词覆盖率」当闸：那是给首问用的，追问的判据是「是不是同一台设备」
+    （`topic_carry.covers`，已在 worker 里算过，捞错设备的走 off_topic，不从这里放行）。
     """
     if not chunks or result.get("catalog"):
         return False
@@ -2829,6 +2917,8 @@ def _weak_hit(chunks: list[dict], result: dict, question: str = "") -> bool:
     sims = [float(c["similarity"]) for c in chunks if c.get("similarity") is not None]
     if sims and max(sims) >= VECTOR_WEAK_SIM:
         return False            # 分数闸不成立 → 当命中处理（保守）
+    if device_covered:
+        return False            # 省略式追问且设备对上了：覆盖率测不准，见 docstring
     return _coverage_ratio(chunks, question) < WEAK_COVER_RATIO
 
 
@@ -2894,8 +2984,19 @@ def _device_missing(conn, tokens: list[str]) -> bool:
 
 
 def _compose_user(question: str, chunks: list[dict], subject: list[str] | None = None,
-                  off_device: list[str] | None = None) -> str:
+                  off_device: list[str] | None = None, clarify: bool = False) -> str:
     parts = []
+    if clarify:
+        # 无实词问句（2026-12-09）：「什么问题」「问题描述」这类，本地 0 命中、联网也只有垃圾。
+        # 这里明确要求反问，否则模型会照 SYSTEM_PROMPT 的兜底写「知识库中未找到相关依据」——
+        # 用户看到的是「你没资料」，实际是「你没说清问什么」，两件事完全不同。
+        parts.append(
+            "（注意：本次问题里没有可以检索的实词——没有客户名、设备型号、指令名，"
+            "也没有具体现象，所以没有资料可引。**不要**联网、**不要**编造、"
+            "**不要**回答「知识库中未找到相关依据」。请用一两句话反问用户，"
+            "问清他想了解哪一家客户、哪台设备或哪个具体现象；"
+            "若对话历史里出现过明确的客户或设备，可以顺带问他是不是指那个。）\n"
+        )
     if subject:
         # 跨轮承接（2026-12-05）：本轮没点名设备，但上一轮明确过（松下 A6L）。
         # 有这句模型才知道「这是同一台设备的追问」，否则只看到一堆别的品牌的手册段落。
@@ -2964,12 +3065,13 @@ def _compose_user(question: str, chunks: list[dict], subject: list[str] | None =
 
 def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None = None,
                   subject: list[str] | None = None,
-                  off_device: list[str] | None = None) -> list[dict]:
+                  off_device: list[str] | None = None,
+                  clarify: bool = False) -> list[dict]:
     """多轮 prompt：system（溯源规则）+ 会话历史（上下文记忆）+ 本次资料与问题。"""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(history or [])
     messages.append({"role": "user",
-                     "content": _compose_user(question, chunks, subject, off_device)})
+                     "content": _compose_user(question, chunks, subject, off_device, clarify)})
     return messages
 
 
@@ -3373,7 +3475,8 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
 
             # 联网兜底（2026-12-05）：本地搜不到 / 捞错了设备 / 命中太弱，才花这次钱。
             # search() 在开关关闭/未配 Key 时直接返回 []，异常也吞在里面，不阻断问答。
-            weak_hit = _weak_hit(chunks, result, question)
+            weak_hit = _weak_hit(chunks, result, question,
+                                 device_covered=bool(subject) and not off_topic)
             if weak_hit:
                 top = max((float(c.get("rerank_score") or c.get("similarity") or 0)
                            for c in chunks), default=0.0)
@@ -3389,7 +3492,14 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 logger.info("命中客户/项目笔记（%s），按笔记作答、不联网",
                             "、".join(sorted({c.get("note_path") or "" for c in chunks
                                               if c.get("note_title_hit")})))
-            if (not chunks or off_topic or weak_hit or concept_missing) and not note_hit:
+            # 无实词问句（「什么问题」「问题描述」）：本地必然 0 命中，联网也只会拿回
+            # 词典释义，正解是反问。承接了设备的追问（subject 非空）不在此列——那种情况
+            # 上一轮已经交代了对象，交给模型按历史答。
+            clarify = not chunks and not subject and _no_content_words(question)
+            if clarify:
+                logger.info("问句没有可检索的实词（%r），不联网、反问澄清", question)
+            if (not chunks or off_topic or weak_hit or concept_missing) and not note_hit \
+                    and not clarify:
                 t_web = time.perf_counter()
                 web_q = topic_carry.build_query(question, focus, result.get("search_q"),
                                                 result.get("expanded"))
@@ -3448,22 +3558,38 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                     trace["brand_fallback"] = {"triggered": bool(result.get("brand_fallback"))}
                 trace["elapsed_total_ms"] = elapsed_ms   # worker 实测，含回退那一整轮
                 trace["gates"] = {"off_topic": off_topic, "weak_hit": weak_hit,
-                                  "concept_missing": concept_missing, "note_hit": note_hit}
+                                  "concept_missing": concept_missing, "note_hit": note_hit,
+                                  "clarify": clarify}
                 trace["web"] = {"enabled": search_service.enabled(conn), "query": web_q,
                                 "triggered": bool(web_chunks), "count": len(web_chunks),
                                 "ms": web_ms}
                 trace["selected"] = {"local": len(chunks), "web": len(web_chunks)}
                 update_retrieval_trace(conn, message_id, trace)
 
-            if (not chunks or off_topic or concept_missing) and not web_chunks and not history:
+            if (not chunks or off_topic or concept_missing) and not web_chunks and not history \
+                    and not clarify:
                 # 首问且本地+联网都没命中：明确未找到（不浪费 LLM 调用）。
                 # off_topic / concept_missing 也走这里——本地那几条要么是别的设备，
                 # 要么只命中了大词（PLC）没答到具体概念（探针回零），拿来回答只会更误导。
                 web_tried = search_service.enabled(conn)
+                # 无命中建议（2026-12-09）：原来只有一句「请换关键词」，用户照做也还是问不出来。
+                # 分三种情况给可执行的下一步——「机器里没有这份资料」「资料在但没讲这个」「两者都有」，
+                # 它们的修法完全不同（加索引位置 / 换手册用语 / 说清设备）。
+                if off_topic and focus:
+                    hint = (f"知识库里没有「{'、'.join(focus)}」的资料。"
+                            f"确认相关手册/笔记所在的文件夹已加入「数据库索引位置」，"
+                            f"入库后这类问题就能在本地回答。")
+                elif concept_missing:
+                    hint = ("资料里有相关手册，但没讲到这个问题里的具体概念。"
+                            "换成手册里的英文术语（如 E_TYPE、HOMEDEF）再问一次，命中率更高。")
+                else:
+                    hint = ("请补上具体设备/型号或现象（例如「A6L 编码器报警 Err44」），"
+                            "或把范围切到「全部」再试。")
                 _finish_message(
                     conn, message_id, session_id,
-                    "知识库中未找到相关依据" + ("，联网搜索也没有返回可用结果" if web_tried else "")
-                    + "。请尝试调整提问范围或换用其他关键词。",
+                    ("知识库中未找到相关依据" if not web_tried else
+                     "知识库中未找到相关依据，联网搜索也没有返回可用结果")
+                    + "。" + hint,
                     "(no-hit)",
                 )
                 if isinstance(trace, dict):
@@ -3478,7 +3604,10 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             # 只有「本地捞错了设备、联网也没有结果」时才提醒模型：剩下的片段跟本轮设备无关。
             # 有网页结果时已经换成了正确的来源，不用再打这个补丁。
             messages = _build_prompt(question, materials, history, subject,
-                                     off_device=focus if (off_topic and not web_chunks) else None)
+                                     off_device=focus if (off_topic and not web_chunks) else None,
+                                     clarify=clarify)
+            if isinstance(trace, dict) and clarify:
+                trace["no_hit_reason"] = "no_content_words"
             # prompt 规模也进轨迹：12k 预算 / 截断是否真的发生，只有字数能说明
             if isinstance(trace, dict):
                 trace["prompt"] = {"messages": len(messages),

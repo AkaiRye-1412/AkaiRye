@@ -330,6 +330,27 @@ export interface RagSession {
   updated_at: string
 }
 
+/** 检索轨迹（后端 trace v1 的宽松视图：字段随版本增加，前端只读要展示的那几个）。 */
+export interface RagTrace {
+  message_id?: number
+  elapsed_ms?: number | null
+  trace?: {
+    total_ms?: number | null
+    elapsed_total_ms?: number | null
+    scope?: Record<string, any>
+    query?: Record<string, any>
+    routes?: { name: string; candidates: number; in_scope: number; ms: number | null }[]
+    locate?: Record<string, any>
+    gates?: Record<string, boolean>
+    web?: { enabled?: boolean; query?: string | null; triggered?: boolean; count?: number }
+    selected?: { local?: number; web?: number }
+    no_hit_reason?: string | null
+    brand_fallback?: any
+    timings_ms?: Record<string, number | null>
+  } | null
+  [k: string]: any
+}
+
 export const ragApi = {
   sessions: () => http.get<RagSession[]>('/api/rag/sessions'),
   createSession: (title?: string) =>
@@ -346,6 +367,8 @@ export const ragApi = {
     http.post<{ message_id: number; title?: string | null }>('/api/rag/ask', body),
   message: (id: number) => http.get<RagMessage>(`/api/rag/messages/${id}`),
   citations: (id: number) => http.get<RagCitation[]>(`/api/rag/citations/${id}`),
+  /** 单条回答的检索轨迹（trace v1）：回答「为什么这么答 / 为什么去联网」。 */
+  trace: (id: number) => http.get<RagTrace>(`/api/rag/traces/${id}`),
   /** 回答打标（检索诊断用）：feedback = 'up' | 'down' | null（null 取消）。 */
   feedback: (id: number, feedback: 'up' | 'down' | null) =>
     http.post<{ message_id: number; feedback: string | null; logged: boolean }>(

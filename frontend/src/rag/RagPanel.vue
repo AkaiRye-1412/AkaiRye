@@ -7,10 +7,10 @@
  * 2026-11-26 修订：会话操作改为显式按键（新建会话 / 清空当前会话），
  * 范围切换改分段控件并显式携带上下文（store.context），窗口可收起为窄轨。
  */
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
-import { ragApi, type RagCitation, type RagMessage } from '@/api'
+import { ragApi, type RagCitation, type RagMessage, type RagTrace } from '@/api'
 import { useRagStore, type ScopeMode } from '@/stores/rag'
 import { useUiStore } from '@/stores/ui'
 import { copyText } from '@/utils/clipboard'
@@ -27,6 +27,69 @@ const listEl = ref<HTMLElement | null>(null)
 // 在本工作台（预览面板 iframe / 缩放）里会飘到页面左上角。
 const sessOpen = ref(false)
 const sessEl = ref<HTMLElement | null>(null)
+
+/**
+ * 检索详情（trace v1）：按需拉取、按消息 id 缓存。
+ * 回答的是「这条为什么这么答」——走了哪几路、哪一档判据让它去联网、查询词是什么。
+ * 失败/旧数据（v19 之前没有 trace）时 cache 里放 null，面板显示「没有检索记录」。
+ */
+const traceOpen = ref<number | null>(null)
+const traceCache = reactive<Record<number, RagTrace['trace'] | null>>({})
+
+async function toggleTrace(id: number) {
+  if (traceOpen.value === id) {
+    traceOpen.value = null
+    return
+  }
+  traceOpen.value = id
+  if (id in traceCache) return
+  try {
+    traceCache[id] = (await ragApi.trace(id)).trace ?? null
+  } catch {
+    traceCache[id] = null
+  }
+}
+
+const ROUTE_CN: Record<string, string> = {
+  fts_main: '正文', fts_expand: '正文扩展', vector_main: '向量', vector_expand: '向量扩展',
+  command: '指令名', note_title: '客户笔记', note_section: '笔记小节',
+  toc_literal: '目录', section_vector: '章节语义', catalog_llm: '章节猜',
+}
+
+const GATE_CN: Record<string, string> = {
+  off_topic: '本地捞到别的设备', weak_hit: '证据过弱', concept_missing: '概念没覆盖',
+  note_hit: '命中客户笔记', clarify: '问题没有实词',
+}
+
+const NO_HIT_CN: Record<string, string> = {
+  local_and_web_empty: '本地与联网都没有',
+  no_content_words: '问题没有可检索的实词',
+}
+
+function traceLines(t: NonNullable<RagTrace['trace']>) {
+  const out: { k: string; v: string }[] = []
+  const total = t.elapsed_total_ms ?? t.total_ms
+  const local = t.selected?.local ?? 0
+  const web = t.selected?.web ?? 0
+  out.push({ k: '取回', v: `本地 ${local} 条 / 网络 ${web} 条 · 检索 ${total ?? '—'} ms` })
+  const routes = (t.routes || [])
+    .filter((r) => (r.candidates || 0) > 0)
+    .map((r) => {
+      const n = ROUTE_CN[r.name] || r.name
+      // 召回数 ≠ 落在范围内的数：品牌收窄时常见 200 召回 / 0 在范围
+      return r.in_scope === r.candidates ? `${n} ${r.candidates}` : `${n} ${r.candidates}→${r.in_scope}`
+    })
+  if (routes.length) out.push({ k: '走的路径', v: routes.join(' · ') })
+  const hits = Object.entries(t.gates || {}).filter(([, v]) => v).map(([k]) => GATE_CN[k] || k)
+  const reason = t.no_hit_reason ? NO_HIT_CN[t.no_hit_reason] || t.no_hit_reason : ''
+  out.push({ k: '判定', v: hits.length ? hits.join('、') : reason || '本地命中' })
+  out.push(
+    t.web?.triggered
+      ? { k: '联网', v: `搜「${t.web.query || ''}」→ ${t.web.count ?? 0} 条` }
+      : { k: '联网', v: t.web?.enabled === false ? '未开启' : '未触发' },
+  )
+  return out
+}
 
 // 在 PDF 手册页打开某本手册时，「当前笔记」这一档实际指向的是这本手册（PdfManuals
 // 会上报 manualId），标签跟着换，否则面板显示"当前笔记"却没有任何笔记，容易误会。
@@ -552,6 +615,20 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
               没用
             </button>
             <span v-if="m.feedback === 'down'" class="vote-note">已记录，用于改进检索</span>
+            <button class="trace-btn" @click="toggleTrace(m.id)">
+              {{ traceOpen === m.id ? '收起检索' : '检索详情' }}
+            </button>
+          </div>
+          <div v-if="traceOpen === m.id" class="trace-box">
+            <template v-if="traceCache[m.id]">
+              <div v-for="line in traceLines(traceCache[m.id]!)" :key="line.k" class="trace-line">
+                <span class="tk">{{ line.k }}</span><span class="tv">{{ line.v }}</span>
+              </div>
+            </template>
+            <div v-else class="trace-line">
+              <span class="tk">轨迹</span>
+              <span class="tv">这条回答没有检索记录（模型直答，或早于轨迹功能的数据）</span>
+            </div>
           </div>
         </div>
       </template>
@@ -948,6 +1025,33 @@ const canClear = computed(() => !!rag.messages.length || !!rag.streaming)
 .vote-btn.on { border-color: var(--blue-line); background: var(--blue-soft); color: var(--blue-ink); }
 .vote-btn:disabled { cursor: default; opacity: 0.6; }
 .vote-note { font-size: 10.5px; color: var(--muted); }
+
+/* 检索详情：默认收起，点开才拉数据；每行「标签 + 值」，标签定宽对齐 */
+.trace-btn {
+  margin-left: auto;
+  padding: 2px 9px;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.trace-btn:hover { border-color: var(--blue-line); color: var(--blue-ink); background: var(--blue-soft); }
+.trace-box {
+  margin-top: 7px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--glass-3);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.trace-line { display: flex; gap: 8px; }
+.trace-line + .trace-line { margin-top: 2px; }
+.tk { flex: 0 0 56px; color: var(--muted); }
+.tv { flex: 1; color: var(--ink-2); word-break: break-word; }
 
 .err { color: var(--red); font-size: 12px; }
 

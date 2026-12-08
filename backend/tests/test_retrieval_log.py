@@ -283,7 +283,9 @@ def test_ask_writes_retrieval_log(app_client, conn, monkeypatch):
     trace = json.loads(row["trace_json"]) if row["trace_json"] else None
     assert trace is not None, "提问后应写入检索轨迹"
     assert trace["version"] == 1
-    assert set(trace["gates"]) == {"off_topic", "weak_hit", "concept_missing", "note_hit"}
+    assert set(trace["gates"]) == {"off_topic", "weak_hit", "concept_missing", "note_hit",
+                                   "clarify"}
+    assert trace["gates"]["clarify"] is False        # 「ACS中的回零方式」有实词，不该反问
     assert trace["web"]["query"] is not None or trace["web"]["triggered"] is False
     assert trace["no_hit_reason"] == "local_and_web_empty"
 
