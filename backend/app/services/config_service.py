@@ -298,7 +298,15 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     # 忽略——界面上没有开关、行为却悄悄少掉几路召回，比留一个没人看得懂的开关更危险。
     # 评测脚本（`eval_retrieval._prepare_profile`）是在本函数**之后**覆盖的，仍可关掉做对照。
     out["cross_lingual_expand"] = True
-    out["expand_llm_fallback"] = True
+    # 术语表 LLM 兜底 **关掉**（2026-12-09 三次独立测量）：同一批 34 条 golden，只改这一项——
+    #   超时 8s（扩展常跑）→ 32/34 @5 / MRR 0.843 / p95 15.3s
+    #   超时 3.5s（跑一半）→ 33/34 @5 / MRR 0.849 / p95 4.4s
+    #   超时 2.5s（基本跑不成）→ 34/34 @5 / MRR 0.855 / p95 3.8s
+    # 扩展越少反而越好：它加的是 `fts_expand`(0.9) / `vector_expand`(0.8) 两路，词一旦泛化
+    # （「ACSPL+ 程序怎么执行」被翻成 program execution 这类），就会把真正的讲义挤出前 5。
+    # 术语表是可控的、零延迟的，漏网的黑话应当**补进 GLOSSARY**（PEG 就是这么修的），
+    # 而不是每次提问让模型自由发挥。代码路径保留：把这一项改回 True 即可启用。
+    out["expand_llm_fallback"] = False
     # 目录映射（LLM 从章节清单里挑节）**关掉**（2026-12-09 量过）：LLM 可用时在 34 条 golden 上
     # 产出 0 次（27 条被术语表/目录字面/章节向量抢先跳过，余下 7 条跑了 LLM 也返回空），
     # 却要为这 7 条各花 2~4s。它的招牌场景「飞拍 → Position Event Generation」已由术语表接管。

@@ -265,13 +265,13 @@ def llm_terms(conn, text: str) -> list[str]:
     try:
         from openai import OpenAI
 
-        # 超时 2.5s + 不重试（2026-12-09 实测下调，原 8s / SDK 默认重试 2 次）：
-        # 这一步是**可选增强**，术语表已覆盖常见概念，它只管漏网的，却同步阻塞在检索链上。
-        # 只改超时不管用——OpenAI SDK 默认重试 2 次，超时会被放大成 3 次尝试 + 退避，
-        # 实测单题仍要 10.7s（q10/q11/q32/q34 都在 10s 档）；关掉重试后回到秒级。
-        # 宁可少几条扩展，也不能让一次提问等十几秒。
+        # 超时 3.5s + 不重试（2026-12-09 实测校准）：这一步是**可选增强**，术语表已覆盖常见
+        # 概念，它只管漏网的，却同步阻塞在检索链上。实测本机模型极不稳定：3 条里 2 条 8s 也超时，
+        # 快的 3.2s 才回。所以取 3.5s——够到得住快的那批，慢的宁可放弃。
+        # **只改超时不管用**：OpenAI SDK 默认 max_retries=2，超时会被放大成 3 次尝试 + 退避，
+        # 实测单题仍要 10.7s（q10/q11/q32/q34 都在 10s 档），必须一起关掉重试。
         client = OpenAI(base_url=cfg["base_url"], api_key=cfg.get("api_key") or "sk-empty",
-                        timeout=2.5, max_retries=0)
+                        timeout=3.5, max_retries=0)
         resp = client.chat.completions.create(
             model=cfg["model"],
             messages=[
@@ -344,11 +344,15 @@ def expand(conn, question: str, *, allow_llm: bool = True) -> dict:
             terms = llm_terms(conn, text)
             source = "llm" if terms else ""
         # 一个词一条 FTS 查询，而不是把若干词拼成一句 OR：
-        # 拼成一句时 bm25 偏爱「命中词种最多」的块，`homing homing method HOMEDEF datum`
+        # 拼一句时 bm25 偏爱「命中词种最多」的块，`homing homing method HOMEDEF datum`
         # 会把 Homing Methods 表压到一堆变量清单后面（实测 10861 直接掉出前 20）；
         # 一个词一路则各自保留自己的排名，RRF 再合，词条本体才顶得上来。
         queries = terms[:MAX_QUERIES]
-        _store(text, terms, queries, source)
+        # **空结果不缓存**（2026-12-09）：LLM 超时/网络失败也会走进来（`llm_terms` 静默返回空），
+        # 缓存 30 分钟等于把一次偶发失败钉死半小时——实测「抖动怎么处理」在基线里撞上一次超时后，
+        # 之后 30 分钟内的检索都看不到 fts_expand 那两路。空了就下次重试（最多 2.5s，不重试）。
+        if terms:
+            _store(text, terms, queries, source)
         glossary_hit = bool(glossary)
     else:
         terms, queries, source = hit
