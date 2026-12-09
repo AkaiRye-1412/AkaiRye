@@ -2098,8 +2098,12 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 手册是英文 PDF、索引里没有中文对照，`回零方式` 的 bigram 在英文正文里 0 命中
     # （实测 ACS 手册前 60 条 0 条），只剩向量一路，答案常常落在章节概览块上。
     # 把概念翻成 homing / E_TYPE 后 FTS 立刻能命中词条本体，且不需要重建索引。
+    # 客户名/项目名问句不走 LLM 兜底（2026-12-09）：「科瑞」「安图」是要在 note_file 元数据里
+    # 查的名字，翻成英文毫无意义，实测单题白等 17.7s。术语表那一步照跑（零成本）。
+    _allow_llm_expand = params.get("expand_llm_fallback", True) \
+        and not _is_note_name_query(conn, search_q)
     xq = (
-        query_expand.expand(conn, search_q, allow_llm=params.get("expand_llm_fallback", True))
+        query_expand.expand(conn, search_q, allow_llm=_allow_llm_expand)
         if params.get("cross_lingual_expand", True)
         else {"terms": [], "queries": [], "vec_text": "", "source": ""}
     )
@@ -2719,6 +2723,36 @@ def _load_history(conn, session_id: int, before_id: int, limit: int | None = Non
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_note_name_query(conn, question: str) -> bool:
+    """问题本身就是一个客户名/项目名（「科瑞」「安图」「聚康 点胶机」）。
+
+    这类问句**不该走 LLM 术语扩展**：客户名是要在 `note_file` 元数据里找的**名字**，
+    不是要翻成英文的概念。实测「科瑞」被送去翻英文，单题耗时 **17.7s**（超时后静默降级成
+    空扩展，结果一点没变），而正确答案本来就在 `customer` 列里；同批 34 条里术语表只认得出
+    13 条，剩下 21 条全在等这次没有收益的翻译。
+
+    匹配口径与 `_note_rows` 保持一致：客户名双向（反向只收前缀）、项目名只收包含。
+    """
+    q = (question or "").strip()
+    if len(q) < 2 or len(q) > 12:
+        return False
+    try:
+        rows = conn.execute(
+            "SELECT customer, project_name FROM note_file WHERE indexed_status='ready'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return False
+    for r in rows:
+        customer = (r["customer"] or "").strip()
+        project = (r["project_name"] or "").strip()
+        if len(customer) >= 2 and (
+                customer in q or (q in customer and customer.startswith(q))):
+            return True
+        if len(project) >= 2 and project in q:
+            return True
+    return False
 
 
 def _coverage_ratio(chunks: list[dict], question: str) -> float:

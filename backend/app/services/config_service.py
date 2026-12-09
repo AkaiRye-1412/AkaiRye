@@ -299,8 +299,13 @@ def _clamp_retrieval(raw: dict[str, Any]) -> dict[str, Any]:
     # 评测脚本（`eval_retrieval._prepare_profile`）是在本函数**之后**覆盖的，仍可关掉做对照。
     out["cross_lingual_expand"] = True
     out["expand_llm_fallback"] = True
-    out["catalog_expand"] = True
-    out["catalog_llm"] = True
+    # 目录映射（LLM 从章节清单里挑节）**关掉**（2026-12-09 量过）：LLM 可用时在 34 条 golden 上
+    # 产出 0 次（27 条被术语表/目录字面/章节向量抢先跳过，余下 7 条跑了 LLM 也返回空），
+    # 却要为这 7 条各花 2~4s。它的招牌场景「飞拍 → Position Event Generation」已由术语表接管。
+    # 保留 `_catalog_rows` 代码与 trace 字段：将来出现术语表收不进、章节向量又够不着的黑话时，
+    # 把这两项改回 True 即可，不用改调用链。
+    out["catalog_expand"] = False
+    out["catalog_llm"] = False
     # 按节回填（2026-12-06）：默认开，只在专题问题上生效（见 rag_service._is_topical）
     out["section_expand"] = _flag(raw.get("section_expand"), True)
     out["page_backfill"] = _flag(raw.get("page_backfill"), True)

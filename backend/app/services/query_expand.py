@@ -265,7 +265,13 @@ def llm_terms(conn, text: str) -> list[str]:
     try:
         from openai import OpenAI
 
-        client = OpenAI(base_url=cfg["base_url"], api_key=cfg.get("api_key") or "sk-empty", timeout=8)
+        # 超时 2.5s + 不重试（2026-12-09 实测下调，原 8s / SDK 默认重试 2 次）：
+        # 这一步是**可选增强**，术语表已覆盖常见概念，它只管漏网的，却同步阻塞在检索链上。
+        # 只改超时不管用——OpenAI SDK 默认重试 2 次，超时会被放大成 3 次尝试 + 退避，
+        # 实测单题仍要 10.7s（q10/q11/q32/q34 都在 10s 档）；关掉重试后回到秒级。
+        # 宁可少几条扩展，也不能让一次提问等十几秒。
+        client = OpenAI(base_url=cfg["base_url"], api_key=cfg.get("api_key") or "sk-empty",
+                        timeout=2.5, max_retries=0)
         resp = client.chat.completions.create(
             model=cfg["model"],
             messages=[
