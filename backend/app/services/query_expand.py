@@ -54,8 +54,12 @@ GLOSSARY: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # 增益 / 环
     (("增益", "比例增益", "积分增益", "微分增益", "pid"),
      ("gain", "proportional gain", "KP", "KI")),
-    (("速度环", "电流环", "位置环", "闭环"),
-     ("velocity loop", "current loop", "position loop", "closed loop")),
+    (("速度环", "电流环", "位置环"), ("velocity loop", "current loop", "position loop")),
+    # 「全闭环」是独立的配置功能（位置环改走光栅尺），实测把它并进「闭环」那组会让
+    # 中文问「全闭环怎么配置」被扩成 velocity/current/position loop 三路英文召回，
+    # 把真正讲配置步骤的【3-7】ACS全闭环配置与调试挤出候选池（2026-12-13 评测集发现）。
+    # dual loop 是手册里的叫法，full closed loop 是直译，两个都留着。
+    (("全闭环", "双闭环"), ("dual loop", "full closed loop", "SLVRAT")),
     # 误差
     (("跟随误差", "位置误差", "跟踪误差"),
      ("following error", "position error", "PE")),
@@ -86,6 +90,13 @@ GLOSSARY: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("绝对值编码器", "绝对式编码器"), ("absolute encoder", "absolute", "ABS")),
     (("增量式编码器", "增量编码器", "增量式"),
      ("incremental encoder", "incremental")),
+    # 位置触发 / 飞拍：手册里叫 PEG（Position Event Generator）
+    # 这一组必须进术语表而不能指望 LLM（2026-12-13 评测集实测）：不在表里时
+    # LLM 每次给出的英文都不同（position trigger / touch probe / PSW），探针语义的
+    # touch probe/PSW 会把 PEG 的召回带偏，同一题两次结果不一样。术语表命中后
+    # 稳定命中 PEG 词条本体（ASSIGNPEG / STARTPEG），且不再触发目录映射。
+    (("位置触发", "位置比较", "位置输出", "位置事件", "飞拍"),
+     ("PEG", "position event", "position compare", "ASSIGNPEG", "STARTPEG")),
     # 探针 / 锁存
     (("探针", "锁存", "位置捕获", "高速输入"), ("probe", "latch", "REGIST", "MARK")),
     # 加加速度 / 加减速
@@ -303,7 +314,7 @@ def clear_cache() -> None:
         _cache.clear()
 
 
-def expand(conn, question: str, *, allow_llm: bool = True) -> dict:
+def expand(conn, question: str) -> dict:
     """把中文问题扩展成英文检索查询。
 
     返回 {terms, queries, vec_text, source, glossary_hit}：
@@ -314,7 +325,7 @@ def expand(conn, question: str, *, allow_llm: bool = True) -> dict:
     - glossary_hit：是否被内置术语表认出来了。调用方据此决定还要不要走目录映射
       （术语表已覆盖的概念，词元对齐已经成立，再花 2~4s 选章节性价比不高）。
 
-    纯英文问题、或扩展关闭时返回空结构（retrieve 侧据此跳过额外两路召回）。
+    纯英文问题时返回空结构（retrieve 侧据此跳过额外两路召回）。
     """
     empty = {"terms": [], "queries": [], "vec_text": "", "source": "", "glossary_hit": False}
     text = normalize(question)
@@ -326,7 +337,7 @@ def expand(conn, question: str, *, allow_llm: bool = True) -> dict:
         glossary = glossary_terms(text)
         terms = glossary
         source = "glossary" if terms else ""
-        if not terms and allow_llm:
+        if not terms:
             terms = llm_terms(conn, text)
             source = "llm" if terms else ""
         # 一个词一条 FTS 查询，而不是把若干词拼成一句 OR：

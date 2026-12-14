@@ -166,6 +166,54 @@ def test_select_maps_ids_back_to_sections(monkeypatch):
         conn.close()
 
 
+def test_select_cache_invalidated_when_catalog_changes(monkeypatch):
+    """目录一变，缓存里的短 id 就指向别的章节了——必须失效，不能静默错配。
+
+    这是真实风险不是理论问题：短 id（A1、A2…）是 `_assign_sids` 按「当前目录里的
+    数组下标」现编号的，而 `groups[mid]` 按块数降序排。往手册里补一大章之后，
+    原来的 A1 可能变成另一节；缓存若只按 (问题, 手册集合) 记，就会一直返回旧对象。
+    """
+    conn = _open()
+    try:
+        catalog.clear_cache()
+        _mk(conn, 906, "Cache Manual", "ACS")
+        _chunk(conn, 91000, 906, "1.1 Original Section", 1)
+        for i in range(12):
+            _chunk(conn, 91001 + i, 906, f"3.{i + 1} Filler {i}", 10 + i)
+        conn.commit()
+
+        calls: list[str] = []
+
+        def fake_llm(conn, text):
+            calls.append(text)
+            return ["A1"]
+
+        monkeypatch.setattr(catalog, "_ask_llm", fake_llm)
+        first = catalog.select(conn, "ACS 原始章节", {"mode": "brand", "brands": ["ACS"]})
+        assert first["sections"][0].title == "1.1 Original Section"
+        assert len(calls) == 1
+
+        # 同库再问一次：应命中缓存，不再调 LLM
+        again = catalog.select(conn, "ACS 原始章节", {"mode": "brand", "brands": ["ACS"]})
+        assert again["sections"][0].title == "1.1 Original Section"
+        assert len(calls) == 1, "指纹没变时应该走缓存"
+
+        # 补一个块数更多的大章，A1 的位置会换人
+        _chunk(conn, 91300, 906, "4.1 Huge New Section", 300)
+        for i in range(12):
+            _chunk(conn, 91301 + i, 906, f"4.1.{i + 1} Sub Filler {i}", 301 + i)
+        conn.commit()
+
+        after = catalog.select(conn, "ACS 原始章节", {"mode": "brand", "brands": ["ACS"]})
+        assert len(calls) == 2, "目录变化后必须重新问，不能复用旧缓存"
+        # 关键断言：返回的仍是「A1」在**新目录**里的含义，而不是旧目录的快照
+        expected = catalog.get(conn).groups[906][0].title
+        assert after["sections"][0].title == expected
+    finally:
+        catalog.clear_cache()
+        conn.close()
+
+
 def test_parse_ids_tolerates_markdown_and_prose():
     assert catalog._parse_ids('```json\n["A3","B7"]\n```') == ["A3", "B7"]
     assert catalog._parse_ids("我觉得是 A3 和 A12 这两节") == ["A3", "A12"]

@@ -72,12 +72,6 @@ def test_defaults_returned_when_not_configured(client):
         "rerank_model_path": "",
         "rerank_top_n": 30,
         "rerank_keep": 8,
-        # 跨语言扩展（2026-12-02）：默认开启，否则中文问英文手册搜不到词条
-        "cross_lingual_expand": True,
-        "expand_llm_fallback": True,
-        # 目录映射（2026-12-02）：默认开启，专治术语表收不全的行业黑话
-        "catalog_expand": True,
-        "catalog_llm": True,
         # 按节回填（2026-12-06）：专题问题命中被切碎的块时，沿 seq 补齐同一节
         "section_expand": True,
         # 页级回填（2026-12-07）：术语定位到整页后补进资料（page_index 的 L1+L4）

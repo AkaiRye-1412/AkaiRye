@@ -4,7 +4,8 @@
 「文件名能识别、提问却识别不了」的口径分裂。
 
 设计要点：
-- 规范品牌仍以 `brand` 表为准；本模块只负责「文本 → 规范品牌」；
+- 产品（品牌）列表由「数据库索引位置」的文件夹名派生（2026-12-13 用户口径），
+  不再由 `brand` 表人工维护枚举；本模块负责「路径/文本 → 规范品牌」；
 - 别名按最长匹配优先，ASCII 用词边界，避免 `asd` 命中 `based` 之类；
 - 产品系列/型号（ACSPl/SPiiPlus/CDHD/DDHD/ZBasic/AGE900）都算品牌线索；
 - 对比类问题（不同品牌/对比/区别/分别）不自动收窄，保留全库。
@@ -16,6 +17,8 @@ import re
 import sqlite3
 import unicodedata
 from datetime import datetime, timezone
+
+from app.services import config_service
 
 # 规范品牌顺序：同时用于 UI 排序与同分时的稳定选择
 DEFAULT_BRANDS: tuple[str, ...] = ("高创", "ACS", "正运动", "Agito")
@@ -138,13 +141,75 @@ def strip_brand_names(text: str) -> str:
     return " ".join(out.split())
 
 
+def recognition_brands() -> list[str]:
+    """「识别用」品牌词表：内置四项 + 别名表里的规范名，与产品列表无关。
+
+    产品列表（`known_brands`）只含文件夹派生和已有数据的品牌，但**打标/识别**
+    不能跟着收缩：笔记放在 05 ASD/ 下、手册放在 E:\\catalog\\ASD 下，哪怕高创
+    还没有任何数据，也得识别成高创并落进 manual.brand / note_brand——
+    识别词汇恒为全集，产品列表才是按文件夹裁出来的视图。
+    """
+    out = list(DEFAULT_BRANDS)
+    for brand in BRAND_ALIASES:
+        if brand not in out:
+            out.append(brand)
+    return out
+
+
+def _path_parts(path: str) -> list[str]:
+    """路径拆成段（斜杠/反斜杠都认），用于逐段找产品文件夹。"""
+    return [p for p in re.split(r"[\\/]+", path or "") if p]
+
+
+def folder_products(conn: sqlite3.Connection) -> list[str]:
+    """「数据库索引位置」文件夹派生的产品名（2026-12-13 用户口径）。
+
+    规则：每个索引位置从末级目录往上找，第一段命中品牌别名的文件夹即产出该
+    规范品牌——E:\\ACS → ACS、E:\\Agito\\Agito使用手册 → Agito；整条路径都没有
+    别名（E:\\catalog、E:\\资料）则不产生产品，交付升级/换盘不会凭空冒出产品名。
+
+    这是纯派生结果：用户在设置页加/删位置、改名文件夹，产品列表即时跟着变，
+    不需要人工维护枚举。文件夹本身不必是纯品牌名，`Agito使用手册` 也能命中。
+    """
+    try:
+        cfg = config_service.get_raw(conn, "paths")
+    except sqlite3.OperationalError:  # 老库/测试桩还没有 config 表：按未配置处理
+        cfg = {}
+    out: list[str] = []
+    for raw in cfg.get("db_roots") or []:
+        for seg in reversed(_path_parts(str(raw))):
+            hits = brand_hits(seg)
+            if hits:
+                brand = sorted(
+                    hits.items(), key=lambda kv: (-kv[1][1], _brand_order(kv[0]))
+                )[0][0]
+                if brand not in out:
+                    out.append(brand)
+                break
+    return out
+
+
 def known_brands(conn: sqlite3.Connection) -> list[str]:
-    """启用的品牌枚举；空表回落到内置四项。"""
-    rows = conn.execute(
-        "SELECT name FROM brand WHERE enabled=1 ORDER BY sort, name"
-    ).fetchall()
-    names = [r["name"] for r in rows]
-    return names or list(DEFAULT_BRANDS)
+    """产品（品牌）列表：文件夹派生的在前，已有手册/笔记里出现的品牌跟在后面。
+
+    第二段是兜底（2026-12-13 用户确认）：手册不在「数据库索引位置」下的品牌
+    （如高创手册放在 E:\\catalog\\ASD，该目录没有品牌文件夹），不应从手册筛选
+    和笔记品牌选择里消失，也不能在下次扫描时被洗成未分类。内置四项默认不出现，
+    只有确实有数据引用时才兜底。
+
+    注意这是「展示/筛选」视图，别拿它做识别词表——打标必须用 `recognition_brands()`。
+    """
+    derived = folder_products(conn)
+
+    def _brands_of(sql: str) -> set[str]:
+        try:
+            return {r["brand"] for r in conn.execute(sql).fetchall() if r["brand"]}
+        except sqlite3.OperationalError:  # 老库未迁移 v9 / 测试桩缺表：按无数据
+            return set()
+
+    residual = _brands_of("SELECT brand FROM manual") | _brands_of("SELECT brand FROM note_brand")
+    tail = [b for b in sorted(residual - set(derived), key=lambda b: (_brand_order(b), b))]
+    return derived + tail
 
 
 def _has_scope_context(scope: dict, mode: str, context: dict | None) -> bool:
@@ -212,7 +277,7 @@ def _now() -> str:
 
 def retag_all(conn: sqlite3.Connection) -> dict:
     """按当前路径重算全部手册品牌；只更新 manual.brand，不解析 PDF、不动 chunk。"""
-    known = known_brands(conn)
+    known = recognition_brands()
     rows = conn.execute(
         "SELECT id, path, brand, status FROM manual WHERE status != 'invalid'"
     ).fetchall()
@@ -297,7 +362,7 @@ def tag_note(
     ).fetchone()
     if row is None:
         return []
-    known = known or known_brands(conn)
+    known = recognition_brands()
 
     collected: dict[tuple[str, str], None] = {}
     for brand in note_path_brands(row["path"], known):
@@ -336,8 +401,12 @@ def clear_note_brands(conn: sqlite3.Connection, path: str, *, commit: bool = Tru
 def set_manual_brands(
     conn: sqlite3.Connection, path: str, brands: list[str], *, commit: bool = True
 ) -> list[str]:
-    """人工指定笔记品牌（覆盖自动结果里同品牌的行，优先级最高）。"""
-    known = known_brands(conn)
+    """人工指定笔记品牌（覆盖自动结果里同品牌的行，优先级最高）。
+
+    只收「识别词汇表」里的规范名：产品列表是文件夹裁出的视图，人工标签不该
+    受视图收缩影响（高创暂时不在列表里，也允许继续挂人工标签）。
+    """
+    known = recognition_brands()
     wanted = [b for b in brands if b in known]
     conn.execute("DELETE FROM note_brand WHERE note_path=? AND source='manual'", (path,))
     now = _now()
@@ -353,17 +422,22 @@ def set_manual_brands(
 
 
 def note_brands_of(conn: sqlite3.Connection, path: str) -> list[str]:
-    """某篇笔记的全部品牌（去重，manual 优先排序）。"""
+    """某篇笔记的全部品牌（去重，按产品列表排序，列表外的按名称排后面）。
+
+    这里用 `known_brands`（含数据兜底）而不是识别词表：笔记一旦标过某个品牌，
+    它在产品列表里就一定存在（known_brands 第二段会把它兜回来），展示顺序稳定。
+    """
     rows = conn.execute(
         "SELECT brand, source FROM note_brand WHERE note_path=?", (path,)
     ).fetchall()
+    order = known_brands(conn)
     brands = {r["brand"] for r in rows}
-    return [b for b in known_brands(conn) if b in brands] + sorted(brands - set(known_brands(conn)))
+    return [b for b in order if b in brands] + sorted(brands - set(order))
 
 
 def retag_notes(conn: sqlite3.Connection) -> dict:
     """重算全部笔记的品牌标签；只写 note_brand，不重建索引。"""
-    known = known_brands(conn)
+    known = recognition_brands()
     paths = [r["path"] for r in conn.execute("SELECT path FROM note_file").fetchall()]
     changed = 0
     detail: list[dict] = []

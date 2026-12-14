@@ -197,13 +197,10 @@ def test_manual_brands_survive_retag():
 
 
 def test_retag_all_updates_manual_only():
+    """重算打标用识别词表（不查 brand 表）：高创手册即使不在文件夹派生的产品列表里，
+    也必须继续识别成高创——否则下次扫描会把它洗成未分类（2026-12-13 口径）。"""
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE brand (name TEXT PRIMARY KEY, sort INTEGER, enabled INTEGER)")
-    conn.executemany(
-        "INSERT INTO brand VALUES (?, ?, 1)",
-        [("高创", 0), ("ACS", 1), ("正运动", 2), ("Agito", 3)],
-    )
     conn.execute("CREATE TABLE manual (id INTEGER PRIMARY KEY, path TEXT, brand TEXT, status TEXT, updated_at TEXT)")
     conn.executemany(
         "INSERT INTO manual VALUES (?, ?, NULL, 'ready', NULL)",

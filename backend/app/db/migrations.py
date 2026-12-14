@@ -214,6 +214,20 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v17 完成（git_repo 增加 staged / unstaged / untracked）")
 
+    if 18 not in applied:
+        # 检索归因（2026-12-14）：记录每一路召回了多少/多少落在范围内/多少进池/多少进 prompt。
+        # 起因：评测集校准后仍答错的问题，光看最终命中块分不清是「没召回到」还是
+        # 「召回到了被配额/分数闸挤掉」还是「进了 prompt 模型没用」——三种情况修法完全不同
+        # （改召回 / 改后处理 / 改 prompt）。列存 JSON，仅整体读写给报告脚本用，不按字段查询。
+        conn.execute("ALTER TABLE rag_retrieval_log ADD COLUMN channels_json TEXT")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(18, 'retrieval_log_channels', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v18 完成（检索日志增加 channels_json 列：每路召回归因）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。

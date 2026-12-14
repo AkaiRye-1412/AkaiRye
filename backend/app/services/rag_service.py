@@ -1839,9 +1839,57 @@ def _rescue_toc(chunks: list[dict], pool: list[dict], limit: int = 3) -> list[di
     return head + extra + tail
 
 
+_EMPTY_XQ = {"terms": [], "queries": [], "vec_text": "", "source": "", "glossary_hit": False}
+_EMPTY_CQ = {"sections": [], "source": "", "candidates": 0}
+
+
+def _expand_and_catalog_parallel(conn_factory, search_q: str, scope: dict) -> tuple[dict, dict]:
+    """并行跑「术语表未命中时的 LLM 扩展」与「目录映射选章节」。
+
+    这两处各要 2~4s（query_expand 的 LLM 兜底、catalog 的选章节），串行时一轮检索
+    光这两步就要 4~8s。它们互不依赖：目录映射用的是原始问题（不带扩展词），只是
+    都在水落石出之后才决定要做——并行把等待压成较长的那一次。
+
+    只在调用方传了 conn_factory 时才进这里（真实问答链路）；评测脚本 / 单测传单连接，
+    保持串行，行为与基线完全一致。两个线程各开一条独立连接：sqlite3 虽允许
+    check_same_thread=False 跨线程共用连接，但并发访问仍会被内部锁串行，隔离更干净。
+
+    任一分支连库失败（Windows 下偶见文件锁）就整体退回串行：宁慢不炸。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run(fn):
+        try:
+            c = conn_factory()
+        except Exception as e:  # noqa: BLE001 —— 连库失败：让调用方退回串行
+            logger.warning("并行预取连库失败（退回串行）：%s", str(e)[:160])
+            return None
+        try:
+            return fn(c)
+        except Exception as e:  # noqa: BLE001 —— 与串行分支一致：单路失败只降级该路
+            logger.warning("并行预取失败（按该路无结果继续）：%s", str(e)[:160])
+            return None
+        finally:
+            c.close()
+
+    def _expand(c):
+        return query_expand.expand(c, search_q)
+
+    def _catalog(c):
+        return catalog.select(c, search_q, scope)
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag-pre") as pool:
+        fx = pool.submit(_run, _expand)
+        fc = pool.submit(_run, _catalog)
+        xq, cq = fx.result(), fc.result()
+    if xq is None:
+        return None, None            # 扩展拿不到 ⇒ 退回串行（catalog 也一起重算）
+    return xq, (cq if cq is not None else _EMPTY_CQ)
+
+
 def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
              min_similarity: float | None = None, rerank: dict | None = None,
-             history_hint: str | None = None) -> dict:
+             history_hint: str | None = None, conn_factory=None) -> dict:
     """混合检索：FTS + 向量双路 → RRF 融合 → scope 过滤 →（可选）reranker 精排。
 
     top_k / min_similarity 传 None 时读设置页配置（config.retrieval）。
@@ -1854,7 +1902,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     跨语言（2026-12-02）：中文假设手册是英文——索引里没有中文对照，中文 bigram 在英文
     正文 0 命中。这里在召回前把中文概念扩成英文术语（query_expand），关键词/向量各多一路，
     使「回零方式」能命中 `Homing Methods`、「反馈类型」能命中 `E_TYPE`。纯查询侧改写，
-    不需要重建索引；config.retrieval.cross_lingual_expand / expand_llm_fallback 可关。
+    不需要重建索引；该路恒开，不提供关闭开关。
     """
     params = config_service.retrieval_params(conn)
     top_k = params["top_k"] if top_k is None else top_k
@@ -1886,11 +1934,20 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 手册是英文 PDF、索引里没有中文对照，`回零方式` 的 bigram 在英文正文里 0 命中
     # （实测 ACS 手册前 60 条 0 条），只剩向量一路，答案常常落在章节概览块上。
     # 把概念翻成 homing / E_TYPE 后 FTS 立刻能命中词条本体，且不需要重建索引。
-    xq = (
-        query_expand.expand(conn, search_q, allow_llm=params.get("expand_llm_fallback", True))
-        if params.get("cross_lingual_expand", True)
-        else {"terms": [], "queries": [], "vec_text": "", "source": ""}
-    )
+    # 先做一次「纯本地」的术语表探测（零成本、不调 LLM）：命中就说明不用走 LLM 兜底。
+    # 术语表命中时 catalog 路按原逻辑本来就会跳过，所以这种情况两处都不必并行。
+    glossary_hit = bool(query_expand.glossary_terms(query_expand.normalize(search_q)))
+    ran_parallel = False
+    parallel_xq: dict | None = None
+    parallel_cq: dict | None = None
+    if conn_factory is not None and not glossary_hit:
+        # 术语表没命中 → query_expand 很可能要调 LLM 兜底；catalog 很可能也要选章节。
+        # 两处各 2~4s，并行跑（见 _expand_and_catalog_parallel）。
+        parallel_xq, parallel_cq = _expand_and_catalog_parallel(conn_factory, search_q, scope)
+        # 连库失败时两个都是 None：退回串行，别为省 2s 把检索搞挂
+        ran_parallel = parallel_xq is not None
+
+    xq = parallel_xq if ran_parallel else query_expand.expand(conn, search_q)
     if xq["terms"]:
         logger.info("查询扩展（%s）：%r → %s", xq["source"], search_q, xq["terms"])
 
@@ -1920,11 +1977,16 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 若只看「有没有条目」，「位置触发」这类问题会被「关闭对位置误差检测」这种
     # 撞 2-gram 的假命中占位，反而把唯一能认出 PEG 的 catalog 路关掉。
     toc_strong = bool(toc_secs) and max(s["score"] for s in toc_secs) >= 2.5
-    if params.get("catalog_expand", True) and not xq.get("glossary_hit") and not toc_strong:
-        try:
-            cq = catalog.select(conn, search_q, scope, allow_llm=params.get("catalog_llm", True))
-        except Exception as e:  # noqa: BLE001 —— 目录映射失败绝不能阻断检索
-            logger.warning("目录映射失败（跳过该路）：%s", str(e)[:160])
+    if not xq.get("glossary_hit") and not toc_strong:
+        if parallel_cq is not None:
+            # 并行分支里已经问过模型了。但并行是「猜它会需要」提前跑的——目录路若
+            # 这时强命中，串行逻辑本该跳过 catalog，那就丢弃这份结果，不白用。
+            cq = {"sections": [], "source": "", "candidates": 0} if toc_strong else parallel_cq
+        else:
+            try:
+                cq = catalog.select(conn, search_q, scope)
+            except Exception as e:  # noqa: BLE001 —— 目录映射失败绝不能阻断检索
+                logger.warning("目录映射失败（跳过该路）：%s", str(e)[:160])
     cat_rows: list[dict] = []
     if cq["sections"]:
         logger.info("目录映射（%s）：%r → %s", cq["source"], search_q,
@@ -1948,6 +2010,29 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                  "page_end": s["page_end"], "score": s["score"]} for s in toc_secs],
     }
 
+    # 检索归因（2026-12-14）：每一路召回了多少、有多少落在范围内、最终有几块进了 prompt。
+    # 之前只记「最终命中块」，答错时无法判断是「这条路根本没召回到」还是「召回到了又被
+    # 后续的配额/分数闸挤掉」——两者的修法完全不同（改召回 vs 改后处理）。
+    chstats: dict[str, dict] = {}
+    failures: list[dict] = []      # 未产出的路：{channel, error}，报告里单独列一段
+
+    def _chan(name: str, weight: float, rows: list[dict], fetched: int,
+              ok: bool = True, err: str = "") -> None:
+        """记一路召回。同名通道累加（扩展词可能有多个，各算一路）。
+
+        存 rows 引用而不是只存 id：范围判定 `pred` 要在 _finish_trace 里跑，
+        而它定义在外层，_chan 这里拿不到。
+        """
+        if not ok:
+            failures.append({"channel": name, "error": err[:80]})
+            return
+        slot = chstats.setdefault(name, {"weight": weight, "fetched": 0, "ids": set(),
+                                         "rows": [], "calls": 0})
+        slot["fetched"] += fetched
+        slot["ids"].update(c["id"] for c in rows)
+        slot["rows"].extend(rows)
+        slot["calls"] += 1
+
     # 非全库范围时两路都要过取：scope 过滤发生在召回之后，先截断会让范围内的块
     # 根本进不了候选池（实测品牌=ACS 时，全局 top50 里只有 4 条属于 ACS）。
     wide = not _scope_is_all(scope)
@@ -1959,6 +2044,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 手册里的词条反而进不了候选池（实测 ACSPL 的 2.6.2 JOG 就是这样丢的）。
     # 扩展词各占一路（一路一个概念），命中词条本体的能力比中文 bigram 强得多。
     fts_lists: list[list[dict]] = []
+    fts_labels: list[str] = []     # 每路对应的查询来源，归因时按名字汇报
     for one in [focus or search_q, *xq["queries"]]:
         expr = textutil.phrase_expr(one or "")
         if not expr:
@@ -1972,15 +2058,23 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
             ).fetchall()
         except sqlite3.OperationalError as e:  # 扩展词带 MATCH 特殊字符时：单路失败不拖垮整体
             logger.warning("关键词检索失败（%r）：%s", one, str(e)[:120])
+            _chan("fts_fail", 0.0, [], 0, ok=False, err=str(e))
             continue
         if rows:
-            fts_lists.append(_enrich(conn, [dict(r) for r in rows]))
+            enriched = _enrich(conn, [dict(r) for r in rows])
+            label = "fts_main" if not fts_lists else "fts_expand"
+            _chan(label, 1.0 if label == "fts_main" else 0.9, enriched, len(rows))
+            fts_lists.append(enriched)
+            fts_labels.append(label)
 
     # 向量路（embedding 已配置且库中存在向量时启用；R4 维度一致性由 model_id 保证）
     # 中文原句 + 英文扩展各查一次 KNN：前者管语义，后者管术语对齐（跨语言手册必需）。
     vec_lists: list[list[dict]] = []
     vector_used = False
     has_vec = conn.execute("SELECT 1 FROM chunk_vec LIMIT 1").fetchone() is not None
+    if not has_vec:
+        _chan("vec_main", 0.0, [], 0, ok=False,
+              err="库中没有向量（chunk_vec 为空或未建）")
     if has_vec:
         qtexts = [search_q] + ([xq["vec_text"]] if xq["vec_text"] else [])
         try:
@@ -1988,8 +2082,9 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
         except Exception as e:  # noqa: BLE001 —— 向量化失败降级为纯关键词（不阻断问答）
             logger.warning("查询向量化失败，降级纯关键词：%s", str(e)[:160])
             qvecs = None
+            _chan("vec_main", 0.0, [], 0, ok=False, err=str(e))
         if qvecs and len(qvecs) == len(qtexts):
-            for qvec in qvecs:
+            for qi, qvec in enumerate(qvecs):
                 qjson = json.dumps(qvec)
                 try:
                     # 相似度阈值用 vec_distance_cosine 实测（不依赖向量是否归一化），
@@ -2003,16 +2098,24 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                     ).fetchall()
                 except sqlite3.OperationalError as e:
                     logger.warning("向量检索失败，跳过该路：%s", str(e)[:160])
+                    _chan("vec_fail", 0.0, [], 0, ok=False, err=str(e))
                     continue
                 kept = []
                 for r in rows:
                     item = dict(r)
                     item["similarity"] = round(1.0 - float(item["cos_dist"]), 4)
                     kept.append(item)
+                raw_n = len(kept)
                 if min_similarity and min_similarity > 0:
                     kept = [r for r in kept if r["similarity"] >= min_similarity]
+                label = "vec_main" if qi == 0 else "vec_expand"
                 if kept:
-                    vec_lists.append(_enrich(conn, kept))
+                    enriched = _enrich(conn, kept)
+                    _chan(label, 1.0 if qi == 0 else 0.8, enriched, raw_n)
+                    vec_lists.append(enriched)
+                else:
+                    _chan(label, 0.0, [], raw_n, ok=False,
+                          err=f"全部低于相似度阈值 {min_similarity}（raw {raw_n} 条）")
             vector_used = bool(vec_lists)
 
     # 命令/变量名精确匹配路（手册问答）：中文 bigram 会把 RSNAP / SD 这类短命令名淹没，
@@ -2029,35 +2132,61 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     if sec_rows:
         logger.info("笔记小节命中：%s → %d 块", "、".join(sec_names), len(sec_rows))
 
+    # 归因：目录路/目录映射路/命令路/笔记路在这里登记（它们不在上面 fts/vec 的循环里）
+    if cat_rows:
+        _chan("catalog", CATALOG_WEIGHT, cat_rows, len(cat_rows))
+    elif cq["sections"]:
+        _chan("catalog", 0.0, [], 0, ok=False, err="选中章节后取块为空")
+    if toc_rows:
+        _chan("toc", TOC_WEIGHT, toc_rows, len(toc_rows))
+    if cmd_rows:
+        _chan("cmd", CMD_WEIGHT, cmd_rows, len(cmd_rows))
+    if note_rows:
+        _chan("note_name", NOTE_NAME_WEIGHT, note_rows, len(note_rows))
+    if sec_rows:
+        _chan("note_section", NOTE_SECTION_WEIGHT, sec_rows, len(sec_rows))
+
     # RRF 融合（去重：同一 chunk 取各路较优排名叠加）
     # 权重口径：主关键词路 1.0；扩展关键词路 0.9（英文术语是「借来」的，略低于用户原话）；
     # 主向量路 1.0、扩展语义路 0.8（术语对齐是助攻）；命令路 1.8（精确命中词条最值钱）。
-    weighted: list[tuple[list[dict], float]] = []
+    # 每路带一个通道名：(名字, 候选, 权重)。名字和候选同进同出，归因统计不会错位——
+    # 之前的写法是把名字另建一个列表再 zip，cmd 路无条件入列而那侧只在非空时加，
+    # 结果后面所有路的名字都错了一格（toc 拿到了 cmd 的召回数）。
+    weighted: list[tuple[str, list[dict], float]] = []
     if fts_lists:
-        weighted.append((fts_lists[0], 1.0))
-        weighted.extend((lst, 0.9) for lst in fts_lists[1:])
-    weighted.extend((lst, 1.0 if i == 0 else 0.8) for i, lst in enumerate(vec_lists))
-    weighted.append((cmd_rows, CMD_WEIGHT))
+        weighted.append((fts_labels[0], fts_lists[0], 1.0))
+        weighted.extend((nm, lst, 0.9) for nm, lst in zip(fts_labels[1:], fts_lists[1:]))
+    weighted.extend(
+        (("vec_main" if i == 0 else "vec_expand"), lst, 1.0 if i == 0 else 0.8)
+        for i, lst in enumerate(vec_lists)
+    )
+    weighted.append(("cmd", cmd_rows, CMD_WEIGHT))
     # 客户/项目名路：命中的是「这篇笔记就是你要的」，与命令路同档
     if note_rows:
-        weighted.append((note_rows, NOTE_NAME_WEIGHT))
+        weighted.append(("note_name", note_rows, NOTE_NAME_WEIGHT))
     # 笔记小节路：结构命中，比整篇笔记更精确，权重略高
     if sec_rows:
-        weighted.append((sec_rows, NOTE_SECTION_WEIGHT))
+        weighted.append(("note_section", sec_rows, NOTE_SECTION_WEIGHT))
     # 目录路：LLM 按语义挑出的章节，比关键词更接近用户真正想问的功能。
     # 但它带推测成分（选错就会引入噪声），所以不压过命令名精确匹配，交给精排裁决。
     if cat_rows:
-        weighted.append((cat_rows, CATALOG_WEIGHT))
+        weighted.append(("catalog", cat_rows, CATALOG_WEIGHT))
     # 目录路：章节标题字面命中，比 catalog 的猜测更确定，权重同档
     if toc_rows:
-        weighted.append((toc_rows, TOC_WEIGHT))
+        weighted.append(("toc", toc_rows, TOC_WEIGHT))
 
     scores: dict[int, float] = {}
     first: dict[int, dict] = {}
     # 排名按「范围内的名次」算，而不是全局名次：范围过滤发生在召回之后，若用全局名次
     # 融合，范围外的行会挤占名次（品牌=ACS 时前 200 名里 196 条是别人的内容），
     # 范围内的正确块拿到的分数被系统性压低（实测「回零方式」的 Homing Methods 表进不了前 15）。
-    for ranked, weight in weighted:
+    for name, ranked, weight in weighted:
+        if not ranked:
+            # 空路也要记：否则「目录路召回了 0 块」与「目录路压根没开」在报告里一模一
+            # 样，排查时分不清是没命中还是没执行。
+            chstats.setdefault(name, {"weight": weight, "fetched": 0, "ids": set(),
+                                      "rows": [], "calls": 0})
+            continue
         rank = 0
         for chunk in ranked:
             if not pred(chunk):
@@ -2152,6 +2281,31 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     # 只剩一条（实测「位置触发怎么配置」选中三节，候选池里只留下 1 块）。
     merged = _catalog_first(merged)
 
+    def _finish_trace(chunks: list[dict]) -> dict:
+        """把每路的召回/范围内/进池/最终四个数汇总进 trace。
+
+        答错的问题要看这张表才能分清是「这条路根本没召回到」（fetched=0 或小）、
+        「召回到了但被范围/配额/分数闸挤掉」（in_pool>0 而 final=0），还是
+        「进了 prompt 但模型没用」（final>0 却答错 → 改 prompt 而不是改召回）。
+        """
+        final_ids = {c["id"] for c in chunks}
+        trace["channels"] = [
+            {
+                "channel": name,
+                "weight": round(slot["weight"], 2),
+                "calls": slot["calls"],
+                "fetched": slot["fetched"],
+                # 范围内：用和 RRF 同一套 pred，保证口径一致
+                "in_scope": sum(1 for c in slot["rows"] if pred(c)),
+                "in_pool": len(slot["ids"] & scores.keys()),
+                "final": len(slot["ids"] & final_ids),
+            }
+            for name, slot in sorted(
+                chstats.items(), key=lambda kv: (-kv[1]["weight"], kv[0]))
+        ]
+        trace["failures"] = failures
+        return trace
+
     if rerank.get("enabled") and len(merged) > 1:
         model_path = rerank.get("model_path") or ""
         if reranker.enabled(model_path):
@@ -2193,7 +2347,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
                 merged = _slim_toc(merged)
                 return {"chunks": merged, "vector_used": vector_used, "reranked": True,
                         "rerank_candidates": len(before), "topical": topical,
-                        "page_backfill": len(pages), **trace}
+                        "page_backfill": len(pages), **_finish_trace(merged)}
     keep = TOPICAL_KEEP if topical else top_k
     cap = TOPICAL_DOC_CAP if topical else DOC_CAP
     pool = merged            # 截断前的候选池：_rescue_toc 要从里面捞回被挤掉的整页
@@ -2212,7 +2366,7 @@ def retrieve(conn, question: str, scope: dict, top_k: int | None = None,
     merged = merged if notes_only else _rescue_toc(merged, pool)
     merged = _slim_toc(merged)
     return {"chunks": merged, "vector_used": vector_used, "reranked": False,
-            "topical": topical, "page_backfill": len(pages), **trace}
+            "topical": topical, "page_backfill": len(pages), **_finish_trace(merged)}
 
 
 # ---- Prompt 组装 --------------------------------------------------------------
@@ -2679,37 +2833,56 @@ def log_retrieval(conn, message_id: int, session_id: int, question: str,
     chunks = result.get("chunks") or []
     top = chunks[0].get("rerank_score") if chunks else None
     try:
-        conn.execute(
-            "INSERT INTO rag_retrieval_log (message_id, session_id, question, search_q,"
-            " expanded, expanded_src, scope_json, chunk_ids, chunk_count, top_score,"
-            " reranked, vector_used, elapsed_ms, catalog, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(message_id) DO UPDATE SET question=excluded.question,"
-            " search_q=excluded.search_q, expanded=excluded.expanded,"
-            " expanded_src=excluded.expanded_src, scope_json=excluded.scope_json,"
-            " chunk_ids=excluded.chunk_ids, chunk_count=excluded.chunk_count,"
-            " top_score=excluded.top_score, reranked=excluded.reranked,"
-            " vector_used=excluded.vector_used, elapsed_ms=excluded.elapsed_ms,"
-            " catalog=excluded.catalog",
-            (
-                message_id, session_id, question,
-                result.get("search_q") or "",
-                json.dumps(result.get("expanded") or [], ensure_ascii=False),
-                result.get("expanded_source") or "",
-                json.dumps(scope or {}, ensure_ascii=False),
-                json.dumps([c.get("id") for c in chunks]),
-                len(chunks),
-                float(top) if top is not None else None,
-                1 if result.get("reranked") else 0,
-                1 if result.get("vector_used") else 0,
-                elapsed_ms,
-                json.dumps({
-                    "source": result.get("catalog_source") or "",
-                    "sections": [s.get("title") for s in (result.get("catalog") or [])],
-                }, ensure_ascii=False),
-                _now(),
-            ),
+        # 归因列：老库若还没跑 v18 迁移（理论上不会，启动即迁移），没有这一列——
+        # 诊断数据不值得让问答失败，所以按「列不存在就退回不带归因的写入」处理。
+        channels = json.dumps({
+            "channels": result.get("channels") or [],
+            "failures": result.get("failures") or [],
+        }, ensure_ascii=False) if result.get("channels") is not None else None
+        cols = ("message_id, session_id, question, search_q, expanded, expanded_src,"
+                " scope_json, chunk_ids, chunk_count, top_score, reranked, vector_used,"
+                " elapsed_ms, catalog, channels_json, created_at")
+        base = (
+            message_id, session_id, question,
+            result.get("search_q") or "",
+            json.dumps(result.get("expanded") or [], ensure_ascii=False),
+            result.get("expanded_source") or "",
+            json.dumps(scope or {}, ensure_ascii=False),
+            json.dumps([c.get("id") for c in chunks]),
+            len(chunks),
+            float(top) if top is not None else None,
+            1 if result.get("reranked") else 0,
+            1 if result.get("vector_used") else 0,
+            elapsed_ms,
+            json.dumps({
+                "source": result.get("catalog_source") or "",
+                "sections": [s.get("title") for s in (result.get("catalog") or [])],
+            }, ensure_ascii=False),
+            channels,
+            _now(),
         )
+        upd = (" ON CONFLICT(message_id) DO UPDATE SET question=excluded.question,"
+               " search_q=excluded.search_q, expanded=excluded.expanded,"
+               " expanded_src=excluded.expanded_src, scope_json=excluded.scope_json,"
+               " chunk_ids=excluded.chunk_ids, chunk_count=excluded.chunk_count,"
+               " top_score=excluded.top_score, reranked=excluded.reranked,"
+               " vector_used=excluded.vector_used, elapsed_ms=excluded.elapsed_ms,"
+               " catalog=excluded.catalog, channels_json=excluded.channels_json")
+        try:
+            conn.execute(
+                f"INSERT INTO rag_retrieval_log ({cols}) VALUES ({','.join('?' * len(base))})" + upd,
+                base,
+            )
+        except sqlite3.OperationalError as e:
+            if "channels_json" not in str(e):
+                raise
+            # 老库缺列：去掉归因字段重试一次
+            conn.execute(
+                f"INSERT INTO rag_retrieval_log ({cols.replace(', channels_json', '')})"
+                f" VALUES ({','.join('?' * (len(base) - 1))})" + upd.replace(
+                    ", channels_json=excluded.channels_json", ""),
+                base[:-2] + (base[-1],),
+            )
         conn.commit()
         return True
     except sqlite3.Error as e:  # noqa: BLE001 —— 含 database is locked
@@ -2785,8 +2958,10 @@ def ask(conn, session_id: int, question: str, scope: dict, conn_factory) -> dict
     # 对比类问题保持全库，避免把跨品牌比较限成单品牌（FR-RAG-17）。
     # carry：本会话此前指定过的品牌。用户说过「ACS 的…」之后，后续追问不重复品牌
     # 也留在 ACS 里，直到本轮点名别的品牌（用户口径 2026-11-30）。
+    # 识别用词表（不是产品列表视图）：问句里点名「正运动」但没有对应手册时也要收窄，
+    # 让检索干净地落空并触发联网兜底，而不是在全库里捞别的品牌凑数（2026-12-13）。
     resolved_scope = branding.resolve_scope(
-        scope, question, known=branding.known_brands(conn), context=ctx_snap,
+        scope, question, known=branding.recognition_brands(), context=ctx_snap,
         carry=_last_session_brand(conn, session_id),
     )
     cur = conn.execute(
@@ -2853,7 +3028,7 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
             t_ret = time.perf_counter()
             result = retrieve(conn, question, scope, top_k=params["top_k"],
                               min_similarity=params["min_similarity"],
-                              history_hint=prev_question)
+                              history_hint=prev_question, conn_factory=conn_factory)
             elapsed_ms = int((time.perf_counter() - t_ret) * 1000)
             chunks = result["chunks"]
             # 检索样本先落库（best-effort）：无命中分支下面会直接 return，

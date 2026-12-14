@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.services import indexer, query_expand, rag_service
+from app.services import catalog, indexer, query_expand, rag_service
 from app.ws.events import broker
 
 
@@ -574,7 +574,7 @@ def test_cross_lingual_expand_recalls_english_manual(client):
     """中文提问要能捞到英文手册里的词条（2026-12-02 用户反馈的核心场景）。
 
     「回零方式」的 bigram 在英文正文里 0 命中，靠 query_expand 把概念翻成 homing
-    再走一路关键词召回；关掉开关则应当拿不到这块（证明命中的是扩展，不是巧合）。
+    再走一路关键词召回（该路恒开，无开关）。
     """
     from app.db.database import connect
 
@@ -609,15 +609,79 @@ def test_cross_lingual_expand_recalls_english_manual(client):
         hit = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
         contents = [ch["content"] for ch in hit["chunks"]]
         assert any("Homing Method" in x for x in contents), "中文「回零方式」应命中英文 Homing Methods"
-
-        # 关掉跨语言扩展 → 中文 bigram 在英文正文命中不了，这块进不来
-        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": False}})
-        query_expand.clear_cache()
-        off = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
-        assert not any("Homing Method" in (ch["content"] or "") for ch in off["chunks"])
-        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": True}})
     finally:
         conn.close()
+        query_expand.clear_cache()
+
+
+def test_parallel_prefetch_matches_serial(client, monkeypatch):
+    """并行预取与串行必须给出同样的结果（并行只是为了省那 2~4s 等待，不是换算法）。
+
+    真实链路传 conn_factory 时，术语表未命中会走 `_expand_and_catalog_parallel`；
+    评测脚本/单测传单连接走串行。两条路若分叉，评测集就失去了对线上行为的代表性。
+    """
+    from app.db.database import connect  # noqa: F401 —— 复用 conftest 已配置的临时库
+    from app.db import database
+
+    # 用假 LLM：扩展与选章节都可控，避免真的联网、也让等待可以人为拉长验证重叠
+    monkeypatch.setattr(query_expand, "llm_terms", lambda c, t: ["homing", "HOMEDEF"])
+    monkeypatch.setattr(catalog, "_ask_llm", lambda c, t: ["A1"])
+
+    conn = connect()
+    try:
+        manual_id = conn.execute(
+            "INSERT INTO manual (path, name, brand, status, updated_at)"
+            " VALUES ('/tmp/par.pdf', 'ACS Manual', 'ACS', 'ready', '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        rows = [
+            ("2.2 Predefined Homing Methods",
+             "Table 4-2. Homing Methods\n1 Homing Method 1: Homing on the negative limit switch", 31),
+            ("2.3 Gain Tuning", "The position loop gain KP is tuned by the autotuning routine.", 40),
+        ]
+        now = "2026-01-01T00:00:00Z"
+        for seq, (title, body, page) in enumerate(rows):
+            cur = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (manual_id, seq, title, page, body, f"h{seq}", now),
+            )
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"{title}\n{body}", cur.lastrowid))
+        # 凑够 MIN_ENTRIES，否则 catalog 直接判「无章节结构」
+        for i in range(12):
+            cur = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (manual_id, 10 + i, f"3.{i + 1} Filler Section {i}", 50 + i,
+                 f"filler body {i}", f"f{i}", now),
+            )
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"3.{i + 1} Filler Section {i}\nfiller body {i}", cur.lastrowid))
+        conn.commit()
+
+        kw = dict(top_k=4, min_similarity=0, rerank={"enabled": False})
+
+        def ids_of(res):
+            return [c["id"] for c in res["chunks"]]
+
+        catalog.clear_cache()
+        query_expand.clear_cache()
+        serial = rag_service.retrieve(conn, "位置触发怎么配置", {"mode": "all"}, **kw)
+
+        catalog.clear_cache()
+        query_expand.clear_cache()
+        parallel = rag_service.retrieve(
+            conn, "位置触发怎么配置", {"mode": "all"}, conn_factory=database.connect, **kw)
+
+        assert ids_of(serial) == ids_of(parallel), "并行与串行的命中集合必须一致"
+        assert serial["expanded"] == parallel["expanded"]
+        assert [s["title"] for s in serial["catalog"]] == \
+               [s["title"] for s in parallel["catalog"]]
+    finally:
+        conn.close()
+        catalog.clear_cache()
         query_expand.clear_cache()
 
 

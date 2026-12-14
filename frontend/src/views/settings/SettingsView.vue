@@ -217,7 +217,10 @@ const ROOT_GROUPS: {
     key: 'db_roots',
     label: '数据库索引位置',
     icon: 'database',
-    hint: '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。',
+    // 产品名从这些文件夹派生（2026-12-13）：文件夹名命中品牌别名即成为一个产品
+    hint:
+      '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。' +
+      '产品名也由这些文件夹派生——如 E:\\ACS 即「ACS」、E:\\Agito\\Agito使用手册 即「Agito」。',
     placeholder: 'D:\\KnowledgeBase',
   },
   {
@@ -477,12 +480,6 @@ const RETRIEVAL_DEFAULTS = {
   rerank_model_path: '',
   rerank_top_n: 30,
   rerank_keep: 8,
-  // 跨语言扩展（2026-12-02）：中文提问 → 英文术语，让「回零方式」能命中 Homing Methods
-  cross_lingual_expand: true,
-  expand_llm_fallback: true,
-  // 目录映射（2026-12-02）：LLM 从手册章节标题里挑最相关的，专治「位置触发 / 飞拍」这类黑话
-  catalog_expand: true,
-  catalog_llm: true,
 }
 const retrieval = reactive({ ...RETRIEVAL_DEFAULTS })
 
@@ -491,6 +488,8 @@ const showEmbKey = ref(false)
 
 // ---- 页面数据 --------------------------------------------------------------
 
+/** 产品（品牌）列表：派生自「数据库索引位置」文件夹。
+ * 设置页自身不展示，保存索引位置后刷新一次，保证后续页面读到的是新口径。 */
 const brands = ref<Brand[]>([])
 const kbStats = ref<KbStats | null>(null)
 const dbLoc = ref<{
@@ -507,8 +506,6 @@ const loading = ref(true)
 const saving = ref(false)
 const loadError = ref('')
 
-const newBrand = ref('')
-const addingBrand = ref(false)
 const indexing = ref(false)
 
 let indexTimer: number | null = null
@@ -620,10 +617,6 @@ function retrievalPayload() {
     rerank_model_path: retrieval.rerank_model_path.trim(),
     rerank_top_n: Math.round(clamp(retrieval.rerank_top_n, 5, 100, 30)),
     rerank_keep: Math.round(clamp(retrieval.rerank_keep, 1, 30, 8)),
-    cross_lingual_expand: !!retrieval.cross_lingual_expand,
-    expand_llm_fallback: !!retrieval.expand_llm_fallback,
-    catalog_expand: !!retrieval.catalog_expand,
-    catalog_llm: !!retrieval.catalog_llm,
   }
 }
 
@@ -754,10 +747,6 @@ function syncFromStore() {
     rerank_model_path: c.retrieval?.rerank_model_path ?? RETRIEVAL_DEFAULTS.rerank_model_path,
     rerank_top_n: c.retrieval?.rerank_top_n ?? RETRIEVAL_DEFAULTS.rerank_top_n,
     rerank_keep: c.retrieval?.rerank_keep ?? RETRIEVAL_DEFAULTS.rerank_keep,
-    cross_lingual_expand: c.retrieval?.cross_lingual_expand ?? RETRIEVAL_DEFAULTS.cross_lingual_expand,
-    expand_llm_fallback: c.retrieval?.expand_llm_fallback ?? RETRIEVAL_DEFAULTS.expand_llm_fallback,
-    catalog_expand: c.retrieval?.catalog_expand ?? RETRIEVAL_DEFAULTS.catalog_expand,
-    catalog_llm: c.retrieval?.catalog_llm ?? RETRIEVAL_DEFAULTS.catalog_llm,
   })
   Object.assign(search, {
     enabled: c.search?.enabled === true,
@@ -809,7 +798,7 @@ async function loadPage() {
   loadError.value = ''
   try {
     await configStore.load()
-    await Promise.all([refreshDbLocation(), refreshBrands(), loadWallpapers()])
+    await Promise.all([refreshDbLocation(), loadWallpapers()])
     syncFromStore()
     if (embedding.mode === 'ollama') void loadOllamaModels(true)
     await refreshSide()
@@ -840,6 +829,8 @@ async function refreshBrands() {
     brands.value = []
   }
 }
+
+/** 索引位置保存后产品名可能变了：静默刷新一次，供设置页自身展示（无展示则跳过） */
 
 onMounted(loadPage)
 
@@ -926,6 +917,8 @@ async function saveAll() {
 
     // 以服务端返回为准重建表单（掩码密钥会被清掉，维度等读回）
     await configStore.load()
+    // 索引位置变了 → 产品名（文件夹派生）可能跟着变：刷新列表但不在设置页展示，
+    // 保证保存后其它页面（手册筛选、笔记品牌选择）拉到的已是新口径。
     await Promise.all([refreshDbLocation(), refreshBrands()])
     syncFromStore()
     await refreshSide()
@@ -1085,39 +1078,8 @@ function stopIndexPolling() {
 
 onUnmounted(stopIndexPolling)
 
-// ---- 品牌 ------------------------------------------------------------------
-
-async function addBrand() {
-  const v = newBrand.value.trim()
-  if (!v) return
-  if (brands.value.some((b) => b.name === v)) {
-    ui.toast('warn', '品牌已存在')
-    return
-  }
-  try {
-    await configApi.addBrand(v)
-    newBrand.value = ''
-    addingBrand.value = false
-    await refreshBrands()
-    ui.toast('success', `已新增品牌「${v}」`)
-  } catch (e) {
-    ui.toast('error', `新增失败：${(e as Error).message}`)
-  }
-}
-
-async function toggleBrand(b: Brand) {
-  const next = !b.enabled
-  try {
-    await configApi.patchBrand(b.name, { enabled: next })
-    await refreshBrands()
-    ui.toast(
-      'success',
-      next ? `已启用「${b.name}」` : `已停用「${b.name}」（手册上的品牌标记仍保留）`,
-    )
-  } catch (e) {
-    ui.toast('error', `操作失败：${(e as Error).message}`)
-  }
-}
+// 品牌（产品名）由「数据库索引位置」文件夹派生，不再在设置页维护枚举：
+// 新增产品 = 配置一个命中品牌别名的文件夹；删除产品 = 移除该位置。
 
 // ---- 索引统计 --------------------------------------------------------------
 
@@ -1674,85 +1636,6 @@ const indexPct = computed(() => {
             </div>
           </template>
 
-          <div class="rerank-sep"></div>
-
-          <label class="field rerank-toggle">
-            <span class="field-label">跨语言扩展（中文提问 → 英文手册）</span>
-            <div class="toggle-row">
-              <button
-                class="seg-btn"
-                type="button"
-                :class="{ active: retrieval.cross_lingual_expand }"
-                @click="retrieval.cross_lingual_expand = !retrieval.cross_lingual_expand"
-              >
-                {{ retrieval.cross_lingual_expand ? '已启用' : '未启用' }}
-              </button>
-              <span class="cfg-hint">
-                把「回零方式 / 反馈类型」这类中文概念映射成手册里的英文术语（homing / E_TYPE），
-                再各走一路召回；关掉后中文提问搜不到英文词条
-              </span>
-            </div>
-          </label>
-
-          <template v-if="retrieval.cross_lingual_expand">
-            <label class="field rerank-toggle">
-              <span class="field-label">术语表未命中时用 LLM 兜底</span>
-              <div class="toggle-row">
-                <button
-                  class="seg-btn"
-                  type="button"
-                  :class="{ active: retrieval.expand_llm_fallback }"
-                  @click="retrieval.expand_llm_fallback = !retrieval.expand_llm_fallback"
-                >
-                  {{ retrieval.expand_llm_fallback ? '已启用' : '未启用' }}
-                </button>
-                <span class="cfg-hint">
-                  内置术语表没覆盖的概念，让 LLM 翻成英文检索词（同一问题只翻一次，结果缓存 30 分钟）；
-                  关掉则只认内置术语表，零延迟但覆盖有限
-                </span>
-              </div>
-            </label>
-          </template>
-
-          <label class="field rerank-toggle">
-            <span class="field-label">目录映射（中文黑话 → 手册章节）</span>
-            <div class="toggle-row">
-              <button
-                class="seg-btn"
-                type="button"
-                :class="{ active: retrieval.catalog_expand }"
-                @click="retrieval.catalog_expand = !retrieval.catalog_expand"
-              >
-                {{ retrieval.catalog_expand ? '已启用' : '未启用' }}
-              </button>
-              <span class="cfg-hint">
-                把手册目录摊给模型，让它按功能挑章节——「位置触发 / 飞拍」这类手册里叫
-                Position Event Generation 的说法，术语表永远收不全；
-                术语表已认出的概念不会再走这条路，所以不额外耗时
-              </span>
-            </div>
-          </label>
-
-          <template v-if="retrieval.catalog_expand">
-            <label class="field rerank-toggle">
-              <span class="field-label">目录映射调用 LLM</span>
-              <div class="toggle-row">
-                <button
-                  class="seg-btn"
-                  type="button"
-                  :class="{ active: retrieval.catalog_llm }"
-                  @click="retrieval.catalog_llm = !retrieval.catalog_llm"
-                >
-                  {{ retrieval.catalog_llm ? '已启用' : '未启用' }}
-                </button>
-                <span class="cfg-hint">
-                  每次多 2~4s（同一问题缓存）。关掉后这一路不再召回，等于只用术语表——
-                  覆盖率会明显下降，一般不建议关
-                </span>
-              </div>
-            </label>
-          </template>
-
           <div class="cfg-actions">
             <button class="btn ghost sm" type="button" @click="resetRetrieval">
               <Icon name="eraser" :size="13" />
@@ -2177,58 +2060,6 @@ const indexPct = computed(() => {
         </div>
       </section>
 
-      <!-- ==================== 品牌枚举 ==================== -->
-      <section class="card cfg-card">
-        <header class="cfg-head">
-          <div class="cfg-ic green"><Icon name="book" :size="17" /></div>
-          <div class="cfg-head-text">
-            <h3>品牌枚举</h3>
-            <span>手册筛选与对比使用的固定品牌</span>
-          </div>
-          <span class="badge muted">{{ brands.filter((b) => b.enabled).length }} 个启用</span>
-        </header>
-        <div class="cfg-body">
-          <div class="chips">
-            <button
-              v-for="b in brands"
-              :key="b.name"
-              class="chip brand"
-              :class="{ off: !b.enabled }"
-              type="button"
-              :title="b.enabled ? '点击停用（筛选器中隐藏）' : '点击启用'"
-              @click="toggleBrand(b)"
-            >
-              <span class="chip-text">{{ b.name }}</span>
-              <span class="chip-state">{{ b.enabled ? '启用' : '停用' }}</span>
-            </button>
-            <span v-if="!brands.length && !addingBrand" class="chips-empty">
-              暂无品牌 · 从 PDF 手册解析时自动积累
-            </span>
-            <button
-              v-if="!addingBrand"
-              class="chip add"
-              type="button"
-              @click="addingBrand = true"
-            >
-              <Icon name="plus" :size="11" />新增品牌
-            </button>
-            <span v-else class="chip-input">
-              <input
-                v-model="newBrand"
-                class="input"
-                placeholder="品牌名称"
-                @keyup.enter="addBrand"
-                @keyup.esc="addingBrand = false"
-              />
-              <button class="btn primary sm" type="button" @click="addBrand">新增</button>
-            </span>
-          </div>
-          <p class="field-help">
-            使用固定枚举而非自由输入，避免「高创 / ADVANCED / 高创科技」这类命名分裂；新增与停用即时生效，停用不会清除已有手册的品牌标记。
-          </p>
-        </div>
-      </section>
-
     </div>
 
     <footer class="settings-foot">
@@ -2562,17 +2393,6 @@ p.cfg-hint { margin: 0; }
   font-size: 11.5px;
   line-height: 1;
 }
-.chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
-.chip button {
-  border: 0;
-  background: none;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  border-radius: 3px;
-}
-.chip button:hover { color: var(--red); }
 .chip.add {
   border-style: dashed;
   border-color: var(--blue-line);
@@ -2581,22 +2401,7 @@ p.cfg-hint { margin: 0; }
   cursor: pointer;
 }
 .chip.add:hover { background: var(--blue-soft); }
-.chip.brand { cursor: pointer; font-family: inherit; }
-.chip.brand:hover { border-color: var(--blue-line); }
-.chip.brand .chip-state {
-  font-size: 9.5px;
-  color: var(--green-ink);
-  background: var(--green-soft);
-  border-radius: 3px;
-  padding: 1px 3px;
-}
-.chip.brand.off { opacity: 0.55; border-style: dashed; }
-.chip.brand.off .chip-state { color: var(--muted); background: var(--hairline-soft); }
 .chips-empty { font-size: 10.5px; color: var(--muted); }
-
-.chip-input { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 220px; min-width: 180px; }
-.chip-input .input { height: 28px; font-size: 11.5px; }
-.chip-input .btn { height: 28px; }
 
 /* ---------------- 索引统计（一行版） ----------------
  * 原来是两组上下叠的「大数字 + 小标签」，占两行；现在压成一行小字，

@@ -28,6 +28,22 @@ def test_glossary_hits_servo_concepts():
     assert any(t.lower().startswith("brake") for t in terms)
 
 
+def test_glossary_position_trigger_and_full_closed_loop():
+    """两组必须在术语表里（2026-12-13 评测集发现的两个真实失败）：
+
+    - 「位置触发 / 飞拍」不在表里时 LLM 每次给的英文都不同（position trigger /
+      touch probe / PSW），探针语义会把 PEG 的召回带偏，同一题两次结果不一样；
+    - 「全闭环」以前并进「闭环」那组，会被扩成 velocity/current/position loop
+      三路英文召回，把讲配置步骤的【3-7】全闭环讲义挤出候选池。
+    """
+    terms = query_expand.glossary_terms("位置触发怎么配置")
+    assert "PEG" in terms, terms
+    terms = query_expand.glossary_terms("ACS 全闭环怎么配置")
+    assert "dual loop" in terms, terms
+    # 全闭环不能再展开成通用的环路词（那是「速度环/电流环」的语义）
+    assert "velocity loop" not in terms and "position loop" not in terms
+
+
 def test_expand_returns_one_query_per_term(monkeypatch):
     """一个词一条 FTS 查询：拼成一句 OR 时 bm25 会偏爱「词种最多」的块，词条本体被压下去。"""
     monkeypatch.setattr(query_expand, "_cache", {})
@@ -68,16 +84,6 @@ def test_llm_fallback_is_cached(monkeypatch):
         second = query_expand.expand(conn, "收卷张力不稳怎么调")
         assert second["terms"] == first["terms"]
         assert len(calls) == 1, "第二次应命中缓存，不再调 LLM"
-    finally:
-        conn.close()
-
-
-def test_llm_fallback_can_be_disabled():
-    conn = connect()
-    try:
-        out = query_expand.expand(conn, "收卷张力不稳怎么调", allow_llm=False)
-        assert out["terms"] == []          # 没有术语表命中、又不许调 LLM → 不扩展
-        assert out["queries"] == []
     finally:
         conn.close()
 

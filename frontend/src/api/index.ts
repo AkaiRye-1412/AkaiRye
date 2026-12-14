@@ -10,7 +10,7 @@ export const systemApi = {
   status: () => http.get<SystemStatus>('/api/system/status'),
 }
 
-/** 品牌枚举（FR-RAG-13）：固定枚举 + 可停用，不做自由文本输入 */
+/** 产品（品牌）：由「数据库索引位置」文件夹派生，只读；enabled 保留字段恒为 1 */
 export interface Brand {
   name: string
   sort: number
@@ -23,9 +23,6 @@ export const configApi = {
   pickFolder: () => http.post<{ path: string; cancelled: boolean }>('/api/system/pick-folder', {}),
   save: (patch: Record<string, any>) => http.put<{ saved: string[] }>('/api/config', patch),
   brands: () => http.get<Brand[]>('/api/brands'),
-  addBrand: (name: string) => http.post<Brand>('/api/brands', { name }),
-  patchBrand: (name: string, body: { enabled?: boolean; sort?: number }) =>
-    http.patch<Brand>(`/api/brands/${encodeURIComponent(name)}`, body),
   testLlm: (body: { base_url: string; api_key: string; model: string; temperature?: number }) =>
     http.post<{ ok: boolean; latency_ms?: number; model?: string; reply?: string; error?: string }>(
       '/api/config/test-llm',
