@@ -2442,19 +2442,40 @@ SYSTEM_PROMPT = (
 
 HISTORY_TURNS = 10  # 默认携带的最近消息条数（约 5 轮；设置页 config.retrieval 可调，0 = 不记忆）
 
+# 失败分支落库时写的 model_id 标记（见 _generate_worker 各失败分支）。
+# 这些行存的不是「回答」，若当历史喂给模型，上一轮的「知识库中未找到相关依据」
+# 会被读成已确认的结论，同一问题再问一次反而更答不出来（2026-12-14）。
+_FAILED_MODEL_IDS = ("(no-hit)", "(config-error)", "(error)")
+# model_error 分支用的是真实 model_id，只能靠正文前缀识别（文案见各失败分支）
+_FAILED_CONTENT_PREFIX = "生成失败"
+# 历史里的来源角标（[1][2]）：本轮资料从 [1] 重新编号，历史角标原样进 prompt 会串号。
+# 连带的空白一起收掉——「据 [1] 与 [2]，」剥完会变成「据  与 ，」这种双空格。
+_CITATION_RE = re.compile(r"\s*\[[0-9]+\]")
+
 
 def _load_history(conn, session_id: int, before_id: int, limit: int | None = None) -> list[dict]:
-    """会话历史（当前提问之前的消息；跳过空的 assistant 占位）。limit<=0 即完全不带历史。"""
+    """会话历史（当前提问之前的消息；跳过空的 assistant 占位与失败/无命中消息）。
+
+    limit<=0 即完全不带历史。assistant 正文里的来源角标会被剥掉——那是上一轮的
+    资料编号，与本轮重新编号的 [1] 不是同一套，留着会让模型引用张冠李戴。
+    """
     if limit is None:
         limit = config_service.retrieval_params(conn)["history_turns"]
     if limit <= 0:
         return []
     rows = conn.execute(
         "SELECT role, content FROM rag_message WHERE session_id=? AND id<? AND content != ''"
+        " AND coalesce(model_id, '') NOT IN (?, ?, ?) AND content NOT LIKE ?"
         " ORDER BY id DESC LIMIT ?",
-        (session_id, before_id, limit),
+        (session_id, before_id, *_FAILED_MODEL_IDS, f"{_FAILED_CONTENT_PREFIX}%", limit),
     ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    out = []
+    for r in rows:
+        content = r["content"]
+        if r["role"] == "assistant":
+            content = _CITATION_RE.sub("", content)
+        out.append({"role": r["role"], "content": content})
+    return list(reversed(out))
 
 
 def _coverage_ratio(chunks: list[dict], question: str) -> float:

@@ -450,6 +450,85 @@ def test_context_memory_followup(client, monkeypatch):
     assert "本次检索未命中" in msgs[3]["content"]  # 无新资料提示
 
 
+# ---- 历史质量（2026-12-14） ----------------------------------------------------
+# 失败/无命中消息进历史会让模型沿用上一轮的「未找到」；历史角标与本轮资料编号
+# 不是同一套，原样回灌会串号。两条都在 _load_history 出口统一处理。
+
+def _seed_session(conn, rows: list[tuple]) -> tuple[int, int]:
+    """建一个会话并按顺序写消息，返回 (session_id, 最后一条消息 id)。"""
+    conn.execute(
+        "INSERT INTO rag_session (title, created_at, updated_at)"
+        " VALUES ('新会话', '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z')"
+    )
+    session_id = conn.execute("SELECT max(id) FROM rag_session").fetchone()[0]
+    last = 0
+    for role, content, model_id in rows:
+        last = conn.execute(
+            "INSERT INTO rag_message (session_id, role, content, model_id, created_at)"
+            " VALUES (?, ?, ?, ?, '2026-12-14T00:00:00Z')",
+            (session_id, role, content, model_id),
+        ).lastrowid
+    conn.commit()
+    return session_id, last
+
+
+def test_load_history_skips_failed_messages(client):
+    """失败/无命中消息不进历史：三支失败标记 + model_error 的正文前缀都要排除。"""
+    from app.db import database
+
+    c, _, _ = client  # 触发 DB 初始化（进程内库文件与迁移）
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [
+            ("user", "张力怎么调", None),
+            ("assistant", "调整 PID 到 0.8", "fake-model"),
+            ("user", "量子纠缠是什么", None),
+            ("assistant", "知识库中未找到相关依据。", "(no-hit)"),
+            ("user", "再问一次", None),
+            ("assistant", "生成失败：未配置 LLM 服务", "(config-error)"),
+            ("user", "还是不行", None),
+            ("assistant", "生成失败（model_error）：timeout", "fake-model"),
+            ("user", "内部错误", None),
+            ("assistant", "生成失败（model_error）：内部错误", "(error)"),
+            ("user", "本轮问题", None),
+        ])
+        history = rag_service._load_history(conn, sid, before)
+
+    # 只剩第一轮那对正常的 user/assistant；后续 user 提问保留（它们是真问题），
+    # 但对应的失败回答一条都不能进历史
+    assert "张力怎么调" in history[0]["content"]
+    assert "调整 PID" in history[1]["content"]
+    assert not any("未找到" in m["content"] or "生成失败" in m["content"] for m in history)
+    # assistant 只剩一条（正常那轮）
+    assert sum(1 for m in history if m["role"] == "assistant") == 1
+
+
+def test_load_history_strips_assistant_citations(client):
+    """历史里 assistant 的来源角标剥离；user 提问原样保留（提问里可能真带 [n]）。"""
+    from app.db import database
+
+    c, _, _ = client
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [
+            ("user", "张力波动见 [1] 的说法对吗", None),
+            ("assistant", "据 [1] 与 [2]，先调 PID [1][3]。", "fake-model"),
+            ("user", "再展开", None),
+        ])
+        history = rag_service._load_history(conn, sid, before)
+
+    assert history[0]["content"] == "张力波动见 [1] 的说法对吗"   # user 不动
+    assert history[1]["content"] == "据 与，先调 PID。"
+
+
+def test_load_history_zero_limit_returns_empty(client):
+    """history_turns=0：完全不带历史（设置页的「不记忆」档）。"""
+    from app.db import database
+
+    c, _, _ = client
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [("user", "张力", None)])
+        assert rag_service._load_history(conn, sid, before, limit=0) == []
+
+
 def test_no_hit_first_question_still_short_circuit(client, monkeypatch):
     """首问无命中且无历史：保持短路"未找到"（不浪费 LLM 调用）。"""
     monkeypatch.setattr(indexer, "_embed_texts", lambda conn, texts: None)
