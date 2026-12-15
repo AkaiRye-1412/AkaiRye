@@ -2444,6 +2444,40 @@ SYSTEM_PROMPT = (
     "5. 两方面都不足以回答时，明确回答\"知识库中未找到相关依据\"，禁止编造。"
 )
 
+# ---- 来源分层与权威基准（A/B，2026-12-15 融合 Wiki 口径） --------------------
+# 仅「技术类问题」启用：命中资料里有手册块，或问句含品牌/指令/参数/故障这类技术词。
+# 日常问答（查客户历史、闲聊）不强制三层标注，避免啰嗦；此处不调 LLM，纯规则判定。
+_TECH_WORD_RE = re.compile(
+    r"参数|指令|命令|变量|函数|故障|报警|报错|错误码|回零|换相|限位|编码器|驱动|伺服|"
+    r"电机|接线|配置|调试|标定|增益|滤波|脉冲|反馈|使能|上位机|通信|总线|固件|版本|"
+    r"型号|手册|原理|工作方式|怎么用|用法|语法|示例"
+)
+
+
+def _is_technical_question(question: str, chunks: list[dict]) -> bool:
+    """技术类问题判定（A 的启用条件）：资料含手册块，或问句含技术词/品牌/命令名。"""
+    if any(c.get("manual_id") for c in chunks):
+        return True
+    q = question or ""
+    if branding.brands_in_text(q):
+        return True
+    if textutil.command_terms(q):
+        return True
+    return bool(_TECH_WORD_RE.search(q))
+
+
+# 技术类问题追加到 SYSTEM_PROMPT 末尾的两条规则（A 来源分层 + B 权威基准）。
+# 原文 SYSTEM_PROMPT 一字不改，既有「禁止编造」等断言不受影响。
+_TECH_PROMPT_SUFFIX = (
+    "\n6. 来源分层（技术类问题适用）：每条技术结论必须显式标注来源层级——"
+    "「手册原文」（注明手册名+页码）、「理论推导」（标注「理论推导，非手册原文」）、"
+    "「我的猜测」（标注「我的猜测，未经证实」），三层分开、不得混称；"
+    "资料未给出时写「资料未给出」，不得用猜测补全；\n"
+    "7. 权威基准（技术类问题适用）：标「权威基准」的手册条目是权威来源，"
+    "标「参考，非手册原文」的笔记条目仅作参考；两者对同一事实不一致时，"
+    "以手册为准并明确指出差异；资料里没有手册条目时按现有规则作答，不要强行声称「以手册为准」。"
+)
+
 HISTORY_TURNS = 10  # 默认携带的最近消息条数（约 5 轮；设置页 config.retrieval 可调，0 = 不记忆）
 
 # 失败分支落库时写的 model_id 标记（见 _generate_worker 各失败分支）。
@@ -2709,11 +2743,14 @@ def _compose_user(question: str, chunks: list[dict], subject: list[str] | None =
                 parts.append(f"[{i}] 来源：网络 · {site}{pub} {c.get('url') or ''}\n{c['content']}\n")
                 continue
             if c.get("manual_id"):
+                # 权威基准（2026-12-15，融合 Wiki 口径）：手册条目标「权威基准」，
+                # 笔记条目标「参考，非手册原文」，让模型能按层级判断冲突与标注来源。
                 src = f"手册《{c.get('manual_name') or c['manual_id']}》"
                 if c.get("page"):
                     src += f" 第 {c['page']} 页"
+                src += "（权威基准）"
             else:
-                src = c["note_path"] or "未知"
+                src = f"笔记 {c['note_path'] or '未知'}（参考，非手册原文）"
             title = f" · {c['title_path']}" if c["title_path"] else ""
             parts.append(f"[{i}] 来源：{src}{title}\n{c['content']}\n")
     else:
@@ -2726,8 +2763,14 @@ def _compose_user(question: str, chunks: list[dict], subject: list[str] | None =
 def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None = None,
                   subject: list[str] | None = None,
                   off_device: list[str] | None = None) -> list[dict]:
-    """多轮 prompt：system（溯源规则）+ 会话历史（上下文记忆）+ 本次资料与问题。"""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    """多轮 prompt：system（溯源规则）+ 会话历史（上下文记忆）+ 本次资料与问题。
+
+    技术类问题（A/B 融合 Wiki 口径）：system 末尾追加来源分层与权威基准两条规则。
+    """
+    system = SYSTEM_PROMPT
+    if _is_technical_question(question, chunks):
+        system = SYSTEM_PROMPT + _TECH_PROMPT_SUFFIX
+    messages = [{"role": "system", "content": system}]
     messages.extend(history or [])
     messages.append({"role": "user",
                      "content": _compose_user(question, chunks, subject, off_device)})

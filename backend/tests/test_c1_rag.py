@@ -1266,3 +1266,46 @@ def test_lowercase_command_name_resolved_from_entry_titles(client):
         assert rag_service._focus_query("ACS中的master", conn) == "master"
     finally:
         conn.close()
+
+
+# ---- 来源分层与权威基准（A/B，2026-12-15 融合 Wiki 口径） ---------------------
+
+def test_is_technical_question_rules(client):
+    """技术类判定：资料含手册块 / 问句含品牌 / 命令名 / 技术词 → True；日常问答 → False。"""
+    note_chunk = {"id": 1, "source_type": "note", "note_path": "星河纸业-复卷机.md"}
+    manual_chunk = {"id": 2, "source_type": "manual", "manual_id": 3,
+                    "manual_name": "ACSPL", "page": 10}
+    # 资料含手册块 → 技术类（即使问句本身没有技术词）
+    assert rag_service._is_technical_question("这个怎么弄", [manual_chunk])
+    # 纯笔记资料 + 日常问句 → 非技术类
+    assert not rag_service._is_technical_question("安图生物 有哪些记录", [note_chunk])
+    # 问句含品牌 / 命令名 / 技术词 → 技术类
+    assert rag_service._is_technical_question("ACS 回零方式", [note_chunk])
+    assert rag_service._is_technical_question("PE_G 是什么", [note_chunk])
+    assert rag_service._is_technical_question("张力波动怎么调参数", [note_chunk])
+    # 无资料时：普通闲聊仍非技术类
+    assert not rag_service._is_technical_question("今天天气怎么样", [])
+
+
+def test_build_prompt_tech_suffix(client):
+    """技术类问题：system 追加来源分层与权威基准规则；非技术类不追加。"""
+    manual_chunk = {
+        "id": 2, "source_type": "manual", "manual_id": 3, "manual_name": "ACSPL",
+        "page": 10, "title_path": "2.6.3 MASTER", "content": "MASTER defines motion",
+    }
+    note_chunk = {"id": 1, "source_type": "note", "note_path": "星河纸业-复卷机.md",
+                  "title_path": "复卷机", "content": "张力波动大"}
+    tech = rag_service._build_prompt("MASTER 指令怎么用", [manual_chunk, note_chunk])
+    sys_tech = tech[0]["content"]
+    assert "来源分层" in sys_tech and "权威基准" in sys_tech
+    assert "手册原文" in sys_tech and "理论推导" in sys_tech and "我的猜测" in sys_tech
+    assert "禁止编造" in sys_tech  # 原规则保留
+    user_tech = tech[-1]["content"]
+    # 来源标签：手册标「权威基准」，笔记标「参考，非手册原文」
+    assert "来源：手册《ACSPL》 第 10 页（权威基准）" in user_tech
+    assert "来源：笔记 星河纸业-复卷机.md（参考，非手册原文）" in user_tech
+
+    daily = rag_service._build_prompt("安图生物 有哪些记录", [note_chunk])
+    assert "来源分层" not in daily[0]["content"]
+    assert "权威基准" not in daily[0]["content"]
+    assert "（参考，非手册原文）" in daily[-1]["content"]  # 标签仍带，供模型识别来源
