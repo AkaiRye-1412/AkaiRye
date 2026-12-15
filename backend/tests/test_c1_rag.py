@@ -268,6 +268,108 @@ def test_reindex_after_citations_does_not_break_fk(client, monkeypatch):
         conn.close()
 
 
+# ---- 引用落库字段契约（2026-12-15） ----------------------------------------------
+# 补齐路（示例/页级/目录）贡献的合成块字段比检索块少。示例补齐曾漏了 note_path，
+# _insert_citations 下标取值 KeyError，绕过「引用失败也保住正文」的降级，
+# 把已生成的回答兜底成「生成失败（model_error）：内部错误」（用户问「PCSuite 内的画圆程序」时复现）。
+
+def _seed_message(conn) -> int:
+    """建会话 + 一条 assistant 消息，返回消息 id（引用落库的挂载点）。"""
+    session_id = conn.execute(
+        "INSERT INTO rag_session (title, created_at, updated_at)"
+        " VALUES ('新会话', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')"
+    ).lastrowid
+    return conn.execute(
+        "INSERT INTO rag_message (session_id, role, content, model_id, created_at)"
+        " VALUES (?, 'assistant', '', 'fake-model', '2026-12-15T00:00:00Z')",
+        (session_id,),
+    ).lastrowid
+
+
+def test_example_backfill_rows_carry_citation_fields(client):
+    """示例补齐产出的合成块必须带 note_path 键（值为 None），可直接进引用落库。"""
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-12-15T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at)"
+            " VALUES ('CIRCLE 讲义', 'C:/tmp/circle.pdf', 1, 1, 'ready', 100, 80, ?)", (now,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO manual_page (manual_id, page, title, chars, content)"
+            " VALUES (?, 52, '2.5 CIRCLE', 400, ?)",
+            (mid, "2.5 CIRCLE\nSyntax: CIRCLE center_x center_y radius\nExample:\nCIRCLE 10 20 5"),
+        )
+        conn.commit()
+
+        chunks = [{
+            "id": 1, "manual_id": mid, "note_path": None, "source_type": "manual",
+            "title_path": "2.4 CIRCLE", "page": 50, "content": "CIRCLE draws a circle.",
+        }]
+        rows = rag_service._example_rows(conn, "CIRCLE 怎么画圆", chunks)
+        assert rows, "含 Example 的页应被示例补齐捞到"
+        for r in rows:
+            assert "note_path" in r and r["note_path"] is None
+
+        # 直接进引用落库：两条（原块 + 补齐块）都要写成功，不再 KeyError
+        message_id = _seed_message(conn)
+        rag_service._insert_citations(conn, message_id, chunks + rows)
+        conn.commit()
+        assert conn.execute(
+            "SELECT count(*) FROM rag_citation WHERE message_id=?", (message_id,)
+        ).fetchone()[0] == 1 + len(rows)
+    finally:
+        conn.close()
+
+
+def test_insert_citations_tolerates_missing_fields(client):
+    """块缺 note_path/title_path 等键时按缺省值落库，不再让整轮回答作废。"""
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        message_id = _seed_message(conn)
+        # 只有最小字段：模拟某个通道漏给键
+        rag_service._insert_citations(conn, message_id, [
+            {"source_type": "manual", "manual_id": 7, "page": 52, "content": "CIRCLE example"},
+        ])
+        conn.commit()
+        row = conn.execute(
+            "SELECT source_name, note_path, manual_id, chunk_id FROM rag_citation WHERE message_id=?",
+            (message_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["source_name"] and row["note_path"] is None
+        assert row["manual_id"] == 7 and row["chunk_id"] is None
+    finally:
+        conn.close()
+
+
+def test_citation_write_failure_keeps_generated_answer(client, monkeypatch):
+    """引用落库抛出任何异常（含字段缺失的 KeyError）都只降级为无标签，正文必须保住。"""
+    c, _, _ = client
+    s = c.post("/api/rag/sessions", json={}).json()
+
+    def fake_llm(conn, messages):
+        yield "调整 PID 参数即可 [1]。"
+
+    def broken_insert(conn, message_id, chunks):
+        raise KeyError("note_path")
+
+    monkeypatch.setattr(rag_service, "_llm_stream", fake_llm)
+    monkeypatch.setattr(rag_service, "_insert_citations", broken_insert)
+
+    ask = c.post("/api/rag/ask", json={"session_id": s["id"], "question": "张力波动",
+                                       "scope": {"mode": "all"}}).json()
+    msg = _wait_done(c, ask["message_id"])
+    assert msg["content"] == "调整 PID 参数即可 [1]。"    # 不再被兜底成「生成失败」
+    assert msg["citations"] == []
+    # 未配置 LLM 时 model_id 记为 (unknown)；关键是没落到兜底的 (error)
+    assert msg["model_id"] not in ("(error)", "(config-error)")
+
+
 def test_ask_no_hit_returns_not_found(client, monkeypatch):
     # 向量 KNN 恒有最近邻，"无命中"场景存在于 FTS-only 模式（未配置 embedding）
     monkeypatch.setattr(indexer, "_embed_texts", lambda conn, texts: None)

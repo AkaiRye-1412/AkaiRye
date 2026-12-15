@@ -2,6 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
+| 版本 | v1.1（2026-12-15 依据实现同步：表清单、三期表落位、brand 废弃、派生索引） |
 | 适用范围 | 本项目所有数据库设计、建表与修改 |
 | 技术基线 | 单机 SQLite（WAL 模式）+ FTS5 全文扩展 + sqlite-vec 向量扩展；无独立数据库/缓存服务（见《02.整体架构设计.md》D3） |
 | 强制性 | 数据库设计与修改必须遵守本规则；违反需先修订本规则并经项目所有者确认 |
@@ -82,21 +83,28 @@
 2. 看板统计缓存（NFR-PERF-04）用进程内缓存实现，不入库；
 3. KNN 查询的范围过滤（当前项目/品牌等）允许"向量召回后 SQL 过滤"的后过滤方式，规模内性能足够。
 
-## 12. 三期表
+## 12. 三期表（已落位 · 2026-12-15）
 
-1. 三期模块（终端会话、Git 仓库记录、存量整理批次/回滚）的表结构在**三期启动前补充设计**，本阶段不建表；
-2. `schema_migrations` 机制支持届时平滑加表，无需变更既有表。
+1. 原"三期仅预留"已过期：终端 `terminal_tab`（v4）、Git `git_repo`（v5/v6/v17）、整理 `cleanup_batch`/`cleanup_item`（v3）**均已建表并落位**；
+2. 新增表一律走"新增迁移"，已应用迁移（v1~v18）禁止修改（第 6 节）；
+3. **派生索引**（`manual_page` v15、`manual_toc` v16、`note_brand` v9、`git_repo`）可由主表/真相源 rebuild，不新增真相源，也不触发向量化重索引。
 
-## 13. 现行表清单（本次交付范围）
+## 13. 现行表清单（实现现状，2026-12-15）
 
-| 分组 | 表 |
-|---|---|
-| 配置 | `config`、`brand` |
-| vault 派生 | `note_file` |
-| 手册与队列 | `manual`、`ingest_task` |
-| 切块与检索 | `chunk`、`chunk_fts`（FTS5）、`chunk_vec`（sqlite-vec） |
-| RAG 会话 | `rag_session`、`rag_message`、`rag_citation` |
-| 备份 | `backup_run` |
-| 迁移 | `schema_migrations` |
+| 分组 | 表 | 性质 |
+|---|---|---|
+| 配置 | `config` | 真相源；`brand` 表已废弃（品牌由文件夹派生，见 03 文档 3.1） |
+| vault 派生 | `note_file`（含 `note_type`、绝对路径主键）、`note_brand`(v9) | 可重建 |
+| 附件 | `attachment`(v12) | 读取磁盘优先，表仅扩展 |
+| 手册与队列 | `manual`（8 态）、`ingest_task` | 可重建 |
+| 派生索引 | `manual_page`(v15)、`manual_toc`(v16) | 可由 chunk 重建 |
+| 切块与检索 | `chunk`、`chunk_fts`（FTS5）、`chunk_vec`（sqlite-vec） | 三件套同事务 |
+| RAG 会话 | `rag_session`、`rag_message`、`rag_citation`、`rag_web_citation`(v14) | 会话为备份保护；诊断见下 |
+| 检索诊断 | `rag_retrieval_log`（v10/v11/v18） | 诊断数据，清空会话不删 |
+| 终端 | `terminal_tab`(v4) | 元数据；PTY 仅内存 |
+| 代码仓库 | `git_repo`(v5/v6/v17) | 派生 |
+| 存量整理 | `cleanup_batch`、`cleanup_item`(v3) | 批次 + 回滚快照 |
+| 备份 | `backup_run` | |
+| 迁移 | `schema_migrations` | |
 
-> 表结构详细定义见《03.数据库设计.md》；本规则与该文档不一致时，以本规则为准并同步修订文档。
+> 表结构详细定义见《03.数据库设计.md》；本规则与该文档不一致时，以本规则为准并同步修订文档。迁移版本记录见 03 文档 §3.8。

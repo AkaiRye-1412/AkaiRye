@@ -475,6 +475,35 @@ _REFRESH_INTERVAL_SECONDS = 30 * 60
 _refresh_thread: "threading.Thread | None" = None
 _refresh_stop = threading.Event()
 
+# 一次性后台刷新线程（配置变更后触发）：登记起来，关闭时统一 join。
+# 2026-12-15：此前 start() 后把句柄丢掉，线程里的 DB 连接活过应用生命周期——
+# 测试里表现为下一个用例删临时库文件 WinError 32，生产里则是关停后仍在跑 git。
+_oneshot_lock = threading.Lock()
+_oneshot_threads: "set[threading.Thread]" = set()
+_JOIN_TIMEOUT_SECONDS = 5.0
+# 关闭态：stop_periodic_refresh 之后到下次 start_periodic_refresh 之间，拒绝再起新线程。
+# 关闭流程里配置处理器还会调 refresh_in_background（如清空 paths 时重挂 watchdog），
+# 若照常起线程，它会在下次启动前拿着旧库跑一次 refresh——测试里表现为删掉下一个
+# 用例刚写入的仓库记录（pruned 断言莫名变成 0）。
+_shutting_down = False
+
+
+def _spawn_oneshot(target, name: str) -> None:
+    """起一次性守护线程，跑完自动从登记表摘除；关闭态下直接跳过。"""
+    def _run() -> None:
+        try:
+            target()
+        finally:
+            with _oneshot_lock:
+                _oneshot_threads.discard(threading.current_thread())
+
+    with _oneshot_lock:
+        if _shutting_down:
+            return
+        t = threading.Thread(target=_run, daemon=True, name=name)
+        _oneshot_threads.add(t)
+    t.start()
+
 
 def start_periodic_refresh(conn_factory) -> None:
     """启动后台守护线程：启动稍后刷一次，此后每 30 分钟自动刷新状态。
@@ -483,17 +512,26 @@ def start_periodic_refresh(conn_factory) -> None:
     不打断服务（前端手动「刷新」仍可用）。首次刷新延迟 5s，让服务先对外可用，
     也避免测试里 lifespan 一启动就抢 DB 连接导致文件句柄冲突。
     """
-    global _refresh_thread
+    global _refresh_thread, _refresh_stop
+    global _shutting_down
     if _refresh_thread is not None and _refresh_thread.is_alive():
         return
+    _shutting_down = False          # 重新启动：放行一次性线程
+    # 2026-12-15：停止信号按线程一份，不再共用模块级 Event。
+    # 共用时：关闭 set 后线程尚未醒来，再次启动 clear 会把旧线程「复活」——
+    # 它带着上一次的 conn_factory 永久刷旧库，且 is_alive=true 让新线程永不启动
+    # （uvicorn --reload 与连续建 TestClient 都会踩中）。每个线程持有自己的 Event，
+    # 旧线程无论何时醒来看到的都是已置位的自己的信号，必然退出。
+    stop_event = threading.Event()
+    _refresh_stop = stop_event
 
     def _loop() -> None:
         first = True
-        while not _refresh_stop.is_set():
+        while not stop_event.is_set():
             # 首次延迟，之后按固定周期
-            _refresh_stop.wait(5.0 if first else _REFRESH_INTERVAL_SECONDS)
+            stop_event.wait(5.0 if first else _REFRESH_INTERVAL_SECONDS)
             first = False
-            if _refresh_stop.is_set():
+            if stop_event.is_set():
                 return
             try:
                 conn = conn_factory()
@@ -514,8 +552,29 @@ def start_periodic_refresh(conn_factory) -> None:
 
 
 def stop_periodic_refresh() -> None:
-    """停止后台刷新（供应用关闭时调用）。"""
+    """停止后台刷新（供应用关闭时调用）。
+
+    定期线程与一次性刷新线程都要 join：它们各自持有一条 DB 连接，
+    不 join 就等于把句柄留给下一个使用同库的进程/用例。
+    """
+    global _refresh_thread, _shutting_down
+    with _oneshot_lock:
+        _shutting_down = True       # 先置位：下面 join 期间新起的线程会被拒绝
     _refresh_stop.set()
+    with _oneshot_lock:
+        pending = list(_oneshot_threads)
+    thread = _refresh_thread
+    if thread is not None:
+        pending.append(thread)
+        _refresh_thread = None      # 已 join 过，下次启动会建新线程
+    deadline = time.monotonic() + _JOIN_TIMEOUT_SECONDS
+    for t in pending:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            logger.warning("关闭时仍有 %d 个仓库刷新线程未收尾（超时 %.0fs）",
+                           len(_oneshot_threads), _JOIN_TIMEOUT_SECONDS)
+            break
+        t.join(timeout=remain)
 
 
 def refresh_in_background(conn_factory) -> None:
@@ -535,7 +594,7 @@ def refresh_in_background(conn_factory) -> None:
         except Exception:  # noqa: BLE001 - 后台任务异常不传播
             logger.exception("配置变更后的仓库刷新失败")
 
-    threading.Thread(target=_run, daemon=True, name="git-repo-refresh-on-config").start()
+    _spawn_oneshot(_run, "git-repo-refresh-on-config")
 
 
 # ---- watchdog 监听：代码有改动自动刷新（无需手动点「刷新」） ----

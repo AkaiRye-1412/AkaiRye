@@ -1626,6 +1626,10 @@ def _example_rows(conn, question: str, chunks: list[dict],
             "source_type": "manual",
             "manual_id": mid,
             "manual_name": r["name"] or "",
+            # 手册片段没有笔记路径，但与页级回填/目录补页保持一致必须给键：
+            # 2026-12-15 缺这个键时 _insert_citations 下标取值 KeyError，
+            # 把已生成好的正文连带兜底成「生成失败（model_error）：内部错误」。
+            "note_path": None,
             "page": pg,
             "title_path": (r["title"] or "") + "（含示例）",
             "content": text,
@@ -2783,16 +2787,23 @@ def _insert_citations(conn, message_id: int, chunks: list[dict]) -> None:
     背景（2026-11-29）：手册入库是长事务，其间后台问答要写 rag_citation 会撞
     `database is locked`，整轮回答被兜底成「生成失败」，答案白丢。这里重试几次，
     调用方再把「引用失败」降级为无引用，别让已生成的正文蒸发。
+
+    字段一律 `.get()` 取值（2026-12-15）：补齐路（示例/页级/目录）贡献的合成块字段
+    比检索块少，任一通道漏键都不该让整轮答案作废——缺字段的结果只是这一条引用
+    少个标签，不是答不出来。
     """
     for seq, c in enumerate(chunks, 1):
+        manual_id = c.get("manual_id")
+        note_path = c.get("note_path")
+        chunk_id = c.get("id")
         params = (
-            message_id, seq, c["source_type"],
-            c["note_path"] or ((c.get("manual_name") or f"手册#{c['manual_id']}") if c["manual_id"] else "未知"),
-            c["title_path"], c["page"], c["content"][:200],
-            c["note_path"], c["manual_id"],
+            message_id, seq, c.get("source_type") or ("manual" if manual_id else "note"),
+            note_path or ((c.get("manual_name") or f"手册#{manual_id}") if manual_id else "未知"),
+            c.get("title_path"), c.get("page"), (c.get("content") or "")[:200],
+            note_path, manual_id,
             # 页级回填的合成块 id 是负数（不对应 chunk 表行），写进去会撞外键；
             # 引用仍然可溯源到「手册 + 页码」，只是没有具体块 id。
-            c["id"] if isinstance(c["id"], int) and c["id"] > 0 else None,
+            chunk_id if isinstance(chunk_id, int) and chunk_id > 0 else None,
         )
         for attempt in range(3):
             try:
@@ -3198,13 +3209,16 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
 
             content = "".join(acc)
             t_gen = time.perf_counter()
-            # 引用落库是「增强」不是「前提」：写不进去也要保住正文，最多这次没来源标签
+            # 引用落库是「增强」不是「前提」：写不进去也要保住正文，最多这次没来源标签。
+            # 捕获面放宽到 Exception（2026-12-15）：此前只抓 sqlite3.Error，补齐路缺键的
+            # KeyError 绕过降级，把生成好的正文兜底成「生成失败（model_error）：内部错误」。
+            # 任何写引用异常都按「无标签」降级，warning 留痕以便回头查字段契约。
             try:
                 conn.execute("BEGIN")
                 _insert_citations(conn, message_id, chunks)
                 conn.commit()
-            except sqlite3.Error as e:  # noqa: BLE001 —— 含 database is locked
-                logger.warning("引用落库失败，本次回答保留正文、无来源标签：%s", str(e)[:160])
+            except Exception as e:  # noqa: BLE001 —— 含 database is locked 与字段缺失
+                logger.warning("引用落库失败，本次回答保留正文、无来源标签：%r", str(e)[:160])
                 try:
                     conn.rollback()
                 except sqlite3.Error:
@@ -3215,7 +3229,7 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                     conn.execute("BEGIN")
                     _insert_web_citations(conn, message_id, web_chunks, len(chunks) + 1)
                     conn.commit()
-                except sqlite3.Error as e:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 —— 同上，字段缺失也降级
                     logger.warning("网页来源落库失败（正文与本地引用保留）：%s", str(e)[:160])
                     try:
                         conn.rollback()
