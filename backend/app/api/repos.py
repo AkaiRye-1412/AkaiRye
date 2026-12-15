@@ -1,9 +1,10 @@
 """代码仓库只读（M6 / FR-GIT · 三期 · 04 文档 7 章落位：/api/repos）。
 
-- GET    /api/repos                列表（置顶优先；hidden 默认不返回）
+- GET    /api/repos                列表（普通在前、隐藏在后；hidden 默认不返回）
 - POST   /api/repos/refresh        扫描 + 刷新状态（发现仓库、读 git 只读状态）
-- PATCH  /api/repos/{path}         置顶/取消置顶/隐藏（display）
-- DELETE /api/repos?path=          从列表移除（display='removed'，软删；磁盘不动）
+- PATCH  /api/repos?path=          隐藏 / 恢复显示（display: normal|hidden）
+- DELETE /api/repos?path=          从列表移除（软删；磁盘不动）
+- POST   /api/repos/open-folder?path=  用系统文件管理器打开仓库目录
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,7 +18,7 @@ router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 
 class RepoPatch(BaseModel):
-    display: str  # pin | normal | hidden
+    display: str  # normal | hidden
 
 
 @router.get("")
@@ -72,4 +73,27 @@ def delete_repo(
         raise HTTPException(
             status_code=404,
             detail={"code": "resource_not_found", "message": "仓库不存在，请先刷新"},
+        ) from exc
+
+
+@router.post("/open-folder")
+def open_folder(
+    path: str = Query(..., description="仓库绝对路径"),
+    conn: Connection = Depends(get_db),
+) -> dict:
+    """用系统文件管理器打开仓库目录（资源管理器 / Finder / xdg-open）。
+
+    只允许打开已入库的仓库路径，防止借接口打开任意目录。
+    """
+    try:
+        return git_service.open_folder(conn, path)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "resource_not_found", "message": "仓库目录不存在，请先刷新"},
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "internal_error", "message": f"打开文件夹失败：{exc}"},
         ) from exc

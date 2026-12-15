@@ -485,8 +485,8 @@ export const manualsApi = {
 
 /** ---------------- 代码仓库（M6 / FR-GIT） ---------------- */
 
-/** pin/normal/hidden 是用户可设的三态；removed 是「删除」留下的墓碑态，列表不会返回 */
-export type RepoDisplay = 'pin' | 'normal' | 'hidden' | 'removed'
+/** normal/hidden 是用户可设的两态；removed 是「删除」留下的墓碑态，列表不会返回 */
+export type RepoDisplay = 'normal' | 'hidden' | 'removed'
 
 export interface GitRepo {
   path: string
@@ -519,6 +519,11 @@ export const reposApi = {
     http.patch<GitRepo>(`/api/repos?path=${encodeURIComponent(path)}`, { display }),
   /** 从列表移除：后端只改 display='removed'（软删），磁盘文件不动，之后刷新也不会再加回来 */
   remove: (path: string) => http.delete<GitRepo>(`/api/repos?path=${encodeURIComponent(path)}`),
+  /** 用系统文件管理器打开仓库目录 */
+  openFolder: (path: string) =>
+    http.post<{ path: string; opened: boolean }>(
+      `/api/repos/open-folder?path=${encodeURIComponent(path)}`,
+    ),
 }
 
 /** ---------------- 终端（M5 / FR-TERM） ---------------- */

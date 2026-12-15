@@ -85,8 +85,8 @@
 
 ## 12. 三期表（已落位 · 2026-12-15）
 
-1. 原"三期仅预留"已过期：终端 `terminal_tab`（v4）、Git `git_repo`（v5/v6/v17）、整理 `cleanup_batch`/`cleanup_item`（v3）**均已建表并落位**；
-2. 新增表一律走"新增迁移"，已应用迁移（v1~v18）禁止修改（第 6 节）；
+1. 原"三期仅预留"已过期：终端 `terminal_tab`（v4）、Git `git_repo`（v5/v6/v17/v19）、整理 `cleanup_batch`/`cleanup_item`（v3）**均已建表并落位**；
+2. 新增表一律走"新增迁移"，已应用迁移（v1~v19）禁止修改（第 6 节）；
 3. **派生索引**（`manual_page` v15、`manual_toc` v16、`note_brand` v9、`git_repo`）可由主表/真相源 rebuild，不新增真相源，也不触发向量化重索引。
 
 ## 13. 现行表清单（实现现状，2026-12-15）
@@ -102,7 +102,7 @@
 | RAG 会话 | `rag_session`、`rag_message`、`rag_citation`、`rag_web_citation`(v14) | 会话为备份保护；诊断见下 |
 | 检索诊断 | `rag_retrieval_log`（v10/v11/v18） | 诊断数据，清空会话不删 |
 | 终端 | `terminal_tab`(v4) | 元数据；PTY 仅内存 |
-| 代码仓库 | `git_repo`(v5/v6/v17) | 派生 |
+| 代码仓库 | `git_repo`(v5/v6/v17/v19) | 派生 |
 | 存量整理 | `cleanup_batch`、`cleanup_item`(v3) | 批次 + 回滚快照 |
 | 备份 | `backup_run` | |
 | 迁移 | `schema_migrations` | |
