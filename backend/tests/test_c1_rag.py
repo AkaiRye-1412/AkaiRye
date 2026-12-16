@@ -1287,6 +1287,27 @@ def test_is_technical_question_rules(client):
     assert not rag_service._is_technical_question("今天天气怎么样", [])
 
 
+def test_instruction_prompt_six_sections(client):
+    """指令/参数类问题固定六段式：新增「使用案例」与「相关指令与参考」两节。"""
+    manual_chunk = {
+        "id": 2, "source_type": "manual", "manual_id": 3, "manual_name": "ACSPL",
+        "page": 10, "title_path": "2.6.3 MASTER", "content": "MASTER defines motion",
+    }
+    system = rag_service._build_prompt("MFBDIR 指令怎么用", [manual_chunk])[0]["content"]
+    for heading in ("作用", "语法与取值", "示例", "使用案例", "相关指令与参考", "注意事项"):
+        assert heading in system
+    # 使用案例：只能来自资料，没有就明确写未提供；不得用常识编造
+    assert "只根据本次资料整理实际用法" in system
+    assert "资料未提供使用案例" in system
+    # 相关指令与参考：简单列举 + 手册出处，不展开语法/参数/示例
+    assert "手册名与页码/章节" in system
+    assert "资料未提供相关指令与参考" in system
+    assert "不再展开它们的语法、参数、示例或使用案例" in system
+    # 六段式不受 2h「最多 5 节」限制
+    assert "2d 指令类问题的固定六段不受此限" in system
+    assert "六段式" in system
+
+
 def test_build_prompt_tech_suffix(client):
     """技术类问题：system 追加来源分层与权威基准规则；非技术类不追加。"""
     manual_chunk = {
