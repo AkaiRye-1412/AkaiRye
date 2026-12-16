@@ -1316,17 +1316,21 @@ class VaultService:
                     "SELECT content_hash FROM note_file WHERE path=?", (rel,)
                 ).fetchone()
                 new_hash = content_hash(data)
-                if prev is not None and prev["content_hash"] == new_hash:
-                    return  # R6：hash 去重，误触发（编辑器原子写等）不计变更
-                scan_file(conn, abs_path, rel,
-                          datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                          source_of(conn, abs_path))
-                conn.commit()
-                fields, _, _, _ = parse_frontmatter(data.decode("utf-8", errors="replace"))
-                broker.publish("note.changed", {
-                    "path": rel, "change": change,
-                    "customer": fields.get("name"), "project": fields.get("project"),
-                })
+                file_changed = prev is None or prev["content_hash"] != new_hash
+                if file_changed:
+                    # R6：hash 去重只用于跳过重复的 note_file 同步，不能据此跳过索引：
+                    # save_note / update_meta 等写接口落盘后已同步刷新 note_file.content_hash，
+                    # watchdog 8s 后收到事件时这里必然相等（2026-12-16 事故：工作台内保存的
+                    # 新内容永远不进 chunk）。是否需要重建交给 index_note 按块级哈希判定。
+                    scan_file(conn, abs_path, rel,
+                              datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                              source_of(conn, abs_path))
+                    conn.commit()
+                    fields, _, _, _ = parse_frontmatter(data.decode("utf-8", errors="replace"))
+                    broker.publish("note.changed", {
+                        "path": rel, "change": change,
+                        "customer": fields.get("name"), "project": fields.get("project"),
+                    })
                 # M3 接入：防抖后增量索引（FR-RAG-03/OQ-11；失败不拖垮监听，见下方异常捕获）
                 try:
                     from app.services import indexer
@@ -1334,8 +1338,15 @@ class VaultService:
                     result = indexer.index_note(conn, rel)
                     logger = logging.getLogger("workbench.vault")
                     logger.info("增量索引 %s → %s（%s 块）", rel, result["status"], result["chunks"])
+                    # 回执给前端：笔记页据此把「等待索引」切换为真实结果
+                    broker.publish("index.updated", {
+                        "note_path": rel, "status": result["status"], "chunks": result["chunks"],
+                    })
                 except Exception:  # noqa: BLE001
                     logging.getLogger("workbench.vault").exception("增量索引失败: %s", rel)
+                    broker.publish("index.updated", {
+                        "note_path": rel, "status": "failed", "chunks": 0,
+                    })
             else:
                 conn.execute("DELETE FROM note_file WHERE path=?", (rel,))
                 conn.commit()

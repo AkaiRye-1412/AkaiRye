@@ -322,12 +322,23 @@ const wordCount = computed(() => {
 })
 
 /* 索引状态：初始取 note_file.indexed_status，保存后等 index.updated 回执 */
-const indexState = ref<'ready' | 'pending' | 'failed' | 'excluded'>('ready')
+const indexState = ref<'ready' | 'pending' | 'failed' | 'excluded' | 'unconfirmed'>('ready')
 const indexText = computed(
   () =>
-    ({ ready: '已索引', pending: '等待索引', failed: '索引失败', excluded: '未纳入索引' })[indexState.value],
+    ({
+      ready: '已索引',
+      pending: '等待索引',
+      failed: '索引失败',
+      excluded: '未纳入索引',
+      unconfirmed: '索引未确认',
+    })[indexState.value],
 )
 let indexTimer: number | null = null
+
+function clearIndexTimer() {
+  if (indexTimer) window.clearTimeout(indexTimer)
+  indexTimer = null
+}
 
 function setIndexState(v: NoteRow['indexed_status']) {
   indexState.value = (v || 'ready') as typeof indexState.value
@@ -335,9 +346,13 @@ function setIndexState(v: NoteRow['indexed_status']) {
 
 function markIndexPending() {
   indexState.value = 'pending'
-  if (indexTimer) window.clearInterval(indexTimer)
-  // 兜底：8s 后后端未回执也回到「已索引」（正常由 index.updated 帧先到）
-  indexTimer = window.setInterval(() => setIndexState('ready'), 9000)
+  clearIndexTimer()
+  // 等后端 index.updated 回执（8s 防抖 + 增量索引耗时）；超时只降级为「未确认」，
+  // 绝不无条件改回「已索引」——那会掩盖索引没真正执行的情况（2026-12-16）。
+  indexTimer = window.setTimeout(() => {
+    indexTimer = null
+    if (indexState.value === 'pending') indexState.value = 'unconfirmed'
+  }, 20000)
 }
 
 function applyDetail(info: NoteDetail) {
@@ -358,6 +373,7 @@ async function openNote(path: string) {
     const info = (await notesApi.get(path)) as NoteDetail
     selectedPath.value = path
     applyDetail(info)
+    clearIndexTimer()
     setIndexState(current.value?.indexed_status ?? null)
     // FR-RAG-18：上报当前笔记上下文，RAG 面板据此自动感知范围。两档口径：
     // - 「当前笔记」= project（项目名；售后卡没有 project 字段，用库里的 project_name，
@@ -628,6 +644,7 @@ async function reindex() {
   if (!selectedPath.value) return
   try {
     const r = await notesApi.reindex(selectedPath.value)
+    clearIndexTimer()
     setIndexState(r.status === 'failed' ? 'failed' : 'ready')
     ui.toast(r.status === 'failed' ? 'error' : 'success', `索引${r.status === 'failed' ? '失败' : '完成'}：${r.chunks ?? 0} 块`)
     await refreshList()
@@ -870,7 +887,7 @@ onMounted(async () => {
     eventsSocket.on('index.updated', (payload: unknown) => {
       const p = payload as { note_path?: string; status?: string }
       if (p.note_path && p.note_path === selectedPath.value) {
-        if (indexTimer) window.clearInterval(indexTimer)
+        clearIndexTimer()
         setIndexState(p.status === 'failed' ? 'failed' : 'ready')
       }
     }),
@@ -880,7 +897,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (saveTimer) window.clearTimeout(saveTimer)
-  if (indexTimer) window.clearInterval(indexTimer)
+  clearIndexTimer()
   unsubs.forEach((fn) => fn())
   window.removeEventListener('keydown', onKeydown)
 })
@@ -1062,7 +1079,10 @@ onUnmounted(() => {
         </div>
         <span class="save-status" :class="saveState"><span class="dot" />{{ saveText }}</span>
         <span class="index-chip" :class="indexState">
-          <Icon :name="indexState === 'ready' ? 'checkCircle' : indexState === 'failed' ? 'alert' : 'clock'" :size="13" />
+          <Icon
+            :name="indexState === 'ready' ? 'checkCircle' : indexState === 'failed' || indexState === 'unconfirmed' ? 'alert' : 'clock'"
+            :size="13"
+          />
           {{ indexText }}
         </span>
         <button class="btn sm ghost" :disabled="!dirty || saving" @click="scheduleSaveNow">
@@ -1538,6 +1558,7 @@ onUnmounted(() => {
 .index-chip.pending { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-ink); }
 .index-chip.failed { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
 .index-chip.excluded { background: var(--surface); border-color: var(--line); color: var(--muted); }
+.index-chip.unconfirmed { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-ink); }
 
 .head-warn {
   display: flex;

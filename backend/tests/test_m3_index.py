@@ -165,6 +165,36 @@ def test_incremental_reindex_replaces_chunks(client):
         conn.close()
 
 
+def test_watchdog_indexes_in_app_save(client):
+    """回归（2026-12-16）：工作台内保存后 note_file.hash 已被写接口同步刷新，
+    watchdog 不能仅凭哈希相同就跳过索引，新小节必须进入 chunk。"""
+    c, notes_dir = client
+    c.post("/api/kb/reindex")
+    path = "炬光-振镜温控.md"
+    old = (notes_dir / path).read_text(encoding="utf-8")
+    resp = c.put(
+        f"/api/notes/{path}",
+        json={"content": old + "\n## 2026-12-16 新问题标题\n\n回零时异响，减小急停减速度后正常。\n"},
+    )
+    assert resp.status_code == 200
+
+    from app.db.database import connect
+    from app.services import vault
+
+    # 模拟 watchdog 8s 防抖后触发 _sync_one
+    vault.VaultService()._sync_one(connect, path, "modified")
+
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT content FROM chunk WHERE note_path=? ORDER BY seq", (path,)
+        ).fetchall()
+        assert any("回零时异响" in r["content"] for r in rows)
+        assert sum(r["content"].count("回零时异响") for r in rows) == 1
+    finally:
+        conn.close()
+
+
 def test_whitelist_exclude_deletes_chunks(client):
     """白名单（03 场景 2）：根下文件恒在白名单内（notes_folder 核心）；
     子目录需顶层目录 ∈ folders，移出 → 删块 + excluded，纳入 → 重新索引。"""
