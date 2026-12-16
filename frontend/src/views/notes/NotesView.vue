@@ -632,8 +632,9 @@ function insertToday() {
   onEdit()
   if (rightMode.value !== 'live') setRightMode('live')
   void nextTick(() => {
-    // 纸面按文本定位：模板里的占位标题写成什么样，光标就落到那一行并选中它
-    if (liveEl.value?.focusText('新问题标题')) return
+    // 纸面按文本定位：从末尾往前找，落到刚追加的今日小节标题并选中它，
+    // 避免命中前面旧小节里同名的「新问题标题」
+    if (liveEl.value?.focusText('新问题标题', true)) return
     const scroller = editorAreaEl.value?.querySelector('.live-md') as HTMLElement | null
     if (scroller) scroller.scrollTop = scroller.scrollHeight
   })

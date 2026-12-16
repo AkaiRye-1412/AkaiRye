@@ -831,11 +831,23 @@ function focus() {
 /**
  * 供父组件调用：把光标落到包含 needle 的那一块，并选中 needle 本身。
  * 用于「插入模板后直接改标题」这类场景——纸面没有行号概念，只能按文本找。
+ * pickLast=true 时从末尾往前找（追加到笔记末尾的新小节常有同名占位标题，
+ * 必须落到刚插入的那一块，而不是前面旧小节里的第一个匹配）。
  * 返回是否找到（找不到时调用方可以自己兜底，比如滚到底部）。
  */
-function focusText(needle: string): boolean {
+function focusText(needle: string, pickLast = false): boolean {
   if (!needle) return false
-  const i = blocks.value.findIndex((b) => b.text.includes(needle))
+  let i = -1
+  if (pickLast) {
+    for (let k = blocks.value.length - 1; k >= 0; k--) {
+      if (blocks.value[k].text.includes(needle)) {
+        i = k
+        break
+      }
+    }
+  } else {
+    i = blocks.value.findIndex((b) => b.text.includes(needle))
+  }
   if (i < 0) return false
   const at = blocks.value[i].text.indexOf(needle)
   pendingSelect = needle.length

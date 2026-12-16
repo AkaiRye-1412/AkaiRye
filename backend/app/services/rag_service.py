@@ -20,7 +20,7 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from app.services import (
     branding, catalog, config_service, indexer, page_index, query_expand, reranker,
@@ -1140,7 +1140,7 @@ def _note_rows(conn, question: str) -> tuple[list[dict], list[str]]:
     for path in picked:
         chunks = conn.execute(
             "SELECT c.id, c.note_path, c.title_path, c.content, c.source_type,"
-            " c.manual_id, c.page FROM chunk c"
+            " c.manual_id, c.page, c.seq FROM chunk c"
             " WHERE c.note_path=? AND c.status='ready' ORDER BY c.seq LIMIT ?",
             (path, per)).fetchall()
         used = 0
@@ -3263,6 +3263,146 @@ def _device_missing(conn, tokens: list[str]) -> bool:
     return True
 
 
+# ---- 售后笔记总览排序（2026-12-16 需求） ------------------------------------
+# 客户/品牌/项目总览类问答（命中整篇售后笔记、非单节命中）需要固定版式：
+#   项目按「客户 + 项目」名称升序 → 每个项目先配置 → 未标日期旧记录（排最前）→ 日期小节从早到晚。
+# 模型自己按检索分排序会得到 12-16、11-28、12-02、12-01 这种乱序（用户截图），
+# 所以在送 prompt 之前就把块按上述顺序排好（引用编号随之确定），并写死输出格式。
+_NOTE_DATE_RE = re.compile(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
+_NOTE_CONFIG_TITLES = {"配置", "配置:", "配置："}
+
+
+def _is_note_overview(chunks: list[dict]) -> bool:
+    """是否命中「整篇售后笔记总览」：有 note_title_hit 且不是单节命中。"""
+    return (
+        any(c.get("note_title_hit") and c.get("note_path") for c in chunks)
+        and not any(c.get("note_section_hit") for c in chunks)
+    )
+
+
+def _note_title_last(title_path: str | None) -> str:
+    parts = [s.strip() for s in (title_path or "").split(" / ") if s.strip()]
+    return parts[-1] if parts else ""
+
+
+def _note_section_date(title_path: str | None) -> date | None:
+    """从标题末段取日期（如『项目 / 2026-12-01 新问题标题』），取不到按未标日期处理。"""
+    m = _NOTE_DATE_RE.search(_note_title_last(title_path))
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _is_note_header_chunk(chunk: dict) -> bool:
+    """笔记开头的 `# 标题` + `> 售后支持卡片 |` 占位块（总览里不需要复述）。"""
+    title = chunk.get("title_path") or ""
+    if " / " in title:
+        return False
+    lines = [ln.strip() for ln in (chunk.get("content") or "").splitlines() if ln.strip()]
+    if not lines or not lines[0].startswith("# "):
+        return False
+    return all(ln.startswith("# ") or ln.startswith(">") for ln in lines)
+
+
+def _note_listing_pos(chunk: dict) -> tuple:
+    """同一项目内的原始位置（直接按笔记内 seq，跨笔记再按 path 兜底）。"""
+    seq = chunk.get("seq")
+    return (
+        chunk.get("note_path") or "",
+        seq if isinstance(seq, int) else 10**9,
+        chunk.get("id") or 0,
+    )
+
+
+def order_note_chunks_for_listing(
+    conn, chunks: list[dict]
+) -> list[dict]:
+    """按「项目 → 配置 → 未标日期旧记录 → 日期升序」重排售后笔记块。
+
+    只处理带 note_title_hit 的笔记块；其它来源的块原样接在末尾。
+    同一笔记分组键为 (customer, project)（与需求确认一致：客户+项目，名称升序）。
+    """
+    note_chunks = [c for c in chunks if c.get("note_title_hit") and c.get("note_path")]
+    rest = [c for c in chunks if not (c.get("note_title_hit") and c.get("note_path"))]
+    if not note_chunks:
+        return chunks
+
+    meta: dict[str, tuple[str | None, str | None]] = {}
+    missing = {
+        c.get("note_path") for c in note_chunks
+        if not (c.get("customer") and c.get("project"))
+    }
+    if missing and conn is not None:
+        try:
+            for p in missing:
+                row = conn.execute(
+                    "SELECT customer, project_name FROM note_file WHERE path=?", (p,)
+                ).fetchone()
+                meta[p] = (row["customer"], row["project_name"]) if row else (None, None)
+        except sqlite3.OperationalError:
+            pass
+
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for c in note_chunks:
+        p = c.get("note_path") or ""
+        cust = (c.get("customer") or meta.get(p, (None, None))[0] or "").strip()
+        proj = (c.get("project") or meta.get(p, (None, None))[1] or "").strip()
+        groups.setdefault((cust, proj or p), []).append(c)
+
+    ordered: list[dict] = []
+    for key in sorted(groups):
+        items = sorted(groups[key], key=_note_listing_pos)
+        non_header = [c for c in items if not _is_note_header_chunk(c)]
+        if non_header:
+            items = non_header
+        config: list[dict] = []
+        undated: list[dict] = []
+        dated: list[tuple[date, tuple, dict]] = []
+        for c in items:
+            last = _note_title_last(c.get("title_path"))
+            if last in _NOTE_CONFIG_TITLES:
+                config.append(c)
+                continue
+            d = _note_section_date(c.get("title_path"))
+            if d is None:
+                undated.append(c)
+            else:
+                dated.append((d, _note_listing_pos(c), c))
+        dated.sort(key=lambda it: (it[0], it[1]))
+        ordered.extend(config)
+        ordered.extend(undated)
+        ordered.extend(c for _, _, c in dated)
+    ordered.extend(rest)
+    return ordered
+
+
+def _note_project_labels(chunks: list[dict]) -> list[str]:
+    """按已排好序的块提取项目展示名（客户-项目），保持出现顺序、去重。"""
+    labels: list[str] = []
+    for c in chunks:
+        if not (c.get("note_title_hit") and c.get("note_path")):
+            continue
+        cust = (c.get("customer") or "").strip()
+        proj = (c.get("project") or "").strip()
+        label = f"{cust}-{proj}" if cust and proj else (c.get("note_path") or "")
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+# 总览专用 system 附言：覆盖 SYSTEM_PROMPT 第 2h 条的通用「最多5节」排版，
+# 否则模型会按通用主题分节规则重新组织，把项目/日期顺序打乱。
+_NOTE_LIST_PROMPT_SUFFIX = (
+    "\n8. 售后笔记总览（本次适用）：忽略第 2h 条的主题分节与最多 5 节限制，"
+    "严格按用户消息中给出的项目顺序与「项目 → 配置 → 未标日期旧记录 → 日期从早到晚」结构输出，"
+    "其中「未标日期（旧记录）」与每个日期小节标题必须用三级 Markdown 标题（###），"
+    "不得自行重排项目或日期小节。"
+)
+
+
 def _compose_user(question: str, chunks: list[dict], subject: list[str] | None = None,
                   off_device: list[str] | None = None, clarify: bool = False) -> str:
     parts = []
@@ -3309,11 +3449,23 @@ def _compose_user(question: str, chunks: list[dict], subject: list[str] | None =
     _notes = sorted({c.get("note_path") for c in chunks
                      if c.get("note_title_hit") and c.get("note_path")})
     if _notes and not _secs:
+        projects = _note_project_labels(chunks)
+        project_order = " → ".join(projects) if projects else "、".join(_notes)
         parts.append(
-            f"（本次命中的是售后笔记原文，共 {len(_notes)} 篇：{'、'.join(_notes)}。"
-            f"请**按篇逐条罗列**，一篇都不许漏：每篇先写「笔记 / 项目 / 日期」，再按原文"
-            f"列出现象、配置、排查步骤、处理结论；全部列完后再用一两句归纳共同点。"
-            f"不要把几篇合并成一段笼统总结，不要回问澄清，也不要答「知识库中未找到」。）\n"
+            f"（本次命中的是售后笔记原文，共 {len(_notes)} 篇、{len(projects)} 个项目；"
+            f"资料块已按下面的固定顺序排好，请严格照此输出，不得自行重排：\n"
+            f"1. 按项目依次输出，项目顺序固定为：{project_order}。每个项目单独一节，"
+            f"标题用「## 一、客户-项目」（序号依次递增）；\n"
+            f"2. 每个项目最先输出加粗的「**配置**」：摘录该项目笔记顶层「## 配置」小节的原文条目"
+            f"（没有则写「配置：未记录」）；配置只在这里出现一次，下面的日期小节里不要再写配置；\n"
+            f"3. 配置之后、带日期小节之前，先输出一条三级标题「### 未标日期（旧记录）」：把该项目顶层未标日期的"
+            f"旧小节（现象、排查步骤、注意、后续等）按原文合并列出（没有则省略这一条）；\n"
+            f"4. 之后按日期从早到晚输出带日期的小节：每个日期标题都写成三级标题"
+            f"「### 原标题」（如「### 2026-11-28 新问题标题」，保留笔记原标题文字，不要用加粗代替），"
+            f"按原文逐字段列出现象、排查、处理、结果、待跟进等；不得改日期、不得乱序、"
+            f"不得遗漏任何一个日期小节；\n"
+            f"5. 所有项目都列完后，再用一两句归纳共同点。不要把几个项目合并成笼统总结，"
+            f"不要回问澄清，也不要答「知识库中未找到」。）\n"
         )
     if chunks:
         has_web = any(c.get("source_type") == "web" for c in chunks)
@@ -3356,7 +3508,9 @@ def _build_prompt(question: str, chunks: list[dict], history: list[dict] | None 
     """
     system = SYSTEM_PROMPT
     if _is_technical_question(question, chunks):
-        system = SYSTEM_PROMPT + _TECH_PROMPT_SUFFIX
+        system += _TECH_PROMPT_SUFFIX
+    if _is_note_overview(chunks):
+        system += _NOTE_LIST_PROMPT_SUFFIX
     messages = [{"role": "system", "content": system}]
     messages.extend(history or [])
     messages.append({"role": "user",
@@ -3922,6 +4076,10 @@ def _generate_worker(conn_factory, session_id: int, message_id: int, user_messag
                 broker.publish("rag.stream", {"message_id": message_id, "delta": "", "done": True})
                 return
 
+            # 售后笔记总览：送模型前按「项目 → 配置 → 未标日期 → 日期升序」重排，
+            # 引用编号（[i]）随之固定，与 _insert_citations 写入顺序一致。
+            if _is_note_overview(chunks):
+                chunks = order_note_chunks_for_listing(conn, chunks)
             # 网页条目的编号接在本地片段之后（[1..n] 本地，[n+1..] 网络），
             # 与 _insert_web_citations 的 seq 口径一致
             materials = chunks + web_chunks

@@ -1309,3 +1309,61 @@ def test_build_prompt_tech_suffix(client):
     assert "来源分层" not in daily[0]["content"]
     assert "权威基准" not in daily[0]["content"]
     assert "（参考，非手册原文）" in daily[-1]["content"]  # 标签仍带，供模型识别来源
+
+
+# ---- 售后笔记总览排序（2026-12-16 需求） ---------------------------------------
+
+def _note_chunk(i, seq, title, content, *, note="易高-玻璃切割.md",
+                customer="易高", project="玻璃切割", hit=True):
+    return {
+        "id": i, "seq": seq, "note_path": note, "title_path": title,
+        "content": content, "note_title_hit": hit,
+        "customer": customer, "project": project, "source_type": "note",
+    }
+
+
+def test_order_note_chunks_for_listing_config_undated_dates():
+    """项目内：配置 → 未标日期旧记录（保持原顺序）→ 日期小节从早到晚；
+    笔记开头 `# 标题 + > 售后支持卡片` 占位块不进总览。"""
+    chunks = [
+        _note_chunk(10, 9, "玻璃切割 / 2026-12-16 新问题标题", "## 2026-12-16 新问题标题\n现象：画圆不圆"),
+        _note_chunk(7, 6, "玻璃切割 / 2026-11-28 新问题标题", "## 2026-11-28 新问题标题\n现象：报警88.0"),
+        _note_chunk(9, 8, "玻璃切割 / 2026-12-02 新问题标题", "## 2026-12-02 新问题标题\n现象：55.1"),
+        _note_chunk(8, 7, "玻璃切割 / 2026-12-01 新问题标题", "## 2026-12-01 新问题标题\n现象：A3"),
+        _note_chunk(3, 2, "玻璃切割 / 配置", "## 配置\n- 松下总线\n- AKM100定制电机"),
+        _note_chunk(2, 1, "玻璃切割 / 现象", "## 现象\n驱动器报警88.0"),
+        _note_chunk(1, 0, "玻璃切割", "# 玻璃切割\n\n> 售后支持卡片 |"),
+        _note_chunk(4, 3, "玻璃切割 / 排查步骤", "## 排查步骤\n- 检查供电"),
+        _note_chunk(5, 4, "玻璃切割 / 注意：", "## 注意："),
+        _note_chunk(6, 5, "玻璃切割 / 后续：", "## 后续：\n无"),
+    ]
+    got = rag_service.order_note_chunks_for_listing(None, chunks)
+    assert [c["id"] for c in got] == [3, 2, 4, 5, 6, 7, 8, 9, 10]
+
+
+def test_order_note_chunks_for_listing_projects_sorted_by_customer_project():
+    """多个项目按（客户，项目）名称升序分组：半导体 排在 晶圆检测 前。"""
+    chunks = [
+        _note_chunk(11, 3, "半导体 / 2026-12-07 新问题标题", "D", note="芯晖-半导体.md", customer="芯晖", project="半导体"),
+        _note_chunk(12, 2, "半导体 / 配置", "C", note="芯晖-半导体.md", customer="芯晖", project="半导体"),
+        _note_chunk(21, 3, "晶圆检测 / 2026-12-16 新问题标题", "D", note="芯晖-晶圆检测.md", customer="芯晖", project="晶圆检测"),
+        _note_chunk(22, 1, "晶圆检测 / 配置", "C", note="芯晖-晶圆检测.md", customer="芯晖", project="晶圆检测"),
+    ]
+    got = rag_service.order_note_chunks_for_listing(None, chunks)
+    assert [c["id"] for c in got] == [12, 11, 22, 21]
+
+
+def test_compose_user_note_overview_format():
+    chunks = rag_service.order_note_chunks_for_listing(None, [
+        _note_chunk(1, 2, "玻璃切割 / 配置", "## 配置\n- 松下总线"),
+        _note_chunk(2, 3, "玻璃切割 / 2026-11-28 新问题标题", "## 2026-11-28 新问题标题\n现象：报警88.0"),
+        _note_chunk(3, 4, "玻璃切割 / 2026-12-16 新问题标题", "## 2026-12-16 新问题标题\n现象：画圆不圆"),
+    ])
+    user = rag_service._compose_user("易高", chunks)
+    assert "项目顺序固定为：易高-玻璃切割" in user
+    assert "未标日期（旧记录）" in user
+    assert "### 未标日期（旧记录）" in user
+    assert "三级标题" in user
+    assert "日期从早到晚" in user
+    msgs = rag_service._build_prompt("易高", chunks)
+    assert "售后笔记总览" in msgs[0]["content"]
