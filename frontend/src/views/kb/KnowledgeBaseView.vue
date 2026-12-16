@@ -624,7 +624,13 @@ onUnmounted(() => {
 }
 
 /* ---------------- 索引状态 ---------------- */
-.kb-notes { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+/* min-height 不能是 0：下方 PDF 卡出现入库进度条时会变高，flex column 会把这个卡
+   压到只剩 0 高度，表头与列表内容就会溢出、盖在 PDF 卡上（看起来两行标题叠在一起）。
+   给一个内容下限（表头 + 四五行的量），空间不够时整页滚动，而不是把这张卡压扁。 */
+.kb-notes { display: flex; flex-direction: column; min-height: 260px; flex: 1 1 0; overflow: hidden; }
+/* PDF 卡按内容高度排布，不参与纵向压缩：入库时进度条会临时多出一行，
+   若允许收缩，列表会被压到只剩表头。空间不足交给 .page-kb 整页滚动。 */
+.page-kb :deep(.pdf-wrap) { flex: 0 0 auto; }
 .kb-tools {
   display: flex;
   align-items: center;

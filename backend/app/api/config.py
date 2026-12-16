@@ -1,11 +1,17 @@
-"""配置与品牌（04 文档 3.1：/api/config、test-llm、test-embedding、/api/brands）。"""
+"""配置与品牌（04 文档 3.1：/api/config、test-llm、test-embedding、/api/brands）。
+
+品牌（产品）列表不再由 `brand` 表人工维护枚举（2026-12-13 用户口径）：改为由
+「数据库索引位置」的文件夹名派生，`GET /api/brands` 只读返回派生产品；新增/停用
+品牌接口一并撤掉（文件夹本身就是配置入口）。
+"""
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlite3 import Connection
 
+
 from app.api.deps import get_db
-from app.services import config_service, embedding
+from app.services import branding, config_service, embedding
 
 router = APIRouter(prefix="/api", tags=["config"])
 
@@ -105,42 +111,17 @@ def test_embedding(body: EmbeddingTestIn, conn: Connection = Depends(get_db)) ->
         return {"ok": False, "model": model, "error": str(e)[:300]}
 
 
-# ---- 品牌（FR-RAG-13：固定枚举 + 可配置新增，不做自由文本输入） ----
-
-
-class BrandIn(BaseModel):
-    name: str
-    sort: int | None = None
-
-
-class BrandPatch(BaseModel):
-    enabled: bool | None = None
-    sort: int | None = None
+# ---- 品牌（FR-RAG-13：改由「数据库索引位置」文件夹派生，只读） ----
 
 
 @router.get("/brands")
 def list_brands(conn: Connection = Depends(get_db)) -> list[dict]:
-    rows = conn.execute("SELECT name, sort, enabled FROM brand ORDER BY sort, name").fetchall()
-    return [dict(r) for r in rows]
+    """产品（品牌）列表：文件夹派生的在前，已有手册/笔记里出现的品牌跟在后面。
 
-
-@router.post("/brands", status_code=201)
-def add_brand(body: BrandIn, conn: Connection = Depends(get_db)) -> dict:
-    try:
-        conn.execute("INSERT INTO brand (name, sort) VALUES (?, ?)", (body.name, body.sort or 0))
-        conn.commit()
-    except Exception as e:  # noqa: BLE001 - UNIQUE 冲突
-        raise HTTPException(status_code=409, detail={"code": "state_conflict", "message": "品牌重名"}) from e
-    return {"name": body.name, "sort": body.sort or 0, "enabled": 1}
-
-
-@router.patch("/brands/{name}")
-def patch_brand(name: str, body: BrandPatch, conn: Connection = Depends(get_db)) -> dict:
-    row = conn.execute("SELECT name, sort, enabled FROM brand WHERE name = ?", (name,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "品牌不存在"})
-    sort = body.sort if body.sort is not None else row["sort"]
-    enabled = int(body.enabled) if body.enabled is not None else row["enabled"]
-    conn.execute("UPDATE brand SET sort = ?, enabled = ? WHERE name = ?", (sort, enabled, name))
-    conn.commit()
-    return {"name": name, "sort": sort, "enabled": enabled}
+    `enabled` 一律为 1（保留字段是为了前端按同一结构消费，停用概念已随
+    「品牌枚举」一起撤掉——要隐藏某个产品，取消配置对应文件夹即可）。
+    """
+    return [
+        {"name": name, "sort": i, "enabled": 1}
+        for i, name in enumerate(branding.known_brands(conn))
+    ]

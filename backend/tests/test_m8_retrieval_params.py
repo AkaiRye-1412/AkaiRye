@@ -72,12 +72,12 @@ def test_defaults_returned_when_not_configured(client):
         "rerank_model_path": "",
         "rerank_top_n": 30,
         "rerank_keep": 8,
-        # 跨语言扩展（2026-12-02）：默认开启，否则中文问英文手册搜不到词条
+        # 四个检索开关从设置页删除后由后端固定口径（config_service.retrieval_params）；
+        # 术语表 LLM 兜底与目录映射按 2026-12-09 实测校准为关闭，评测脚本仍可临时覆盖。
         "cross_lingual_expand": True,
-        "expand_llm_fallback": True,
-        # 目录映射（2026-12-02）：默认开启，专治术语表收不全的行业黑话
-        "catalog_expand": True,
-        "catalog_llm": True,
+        "expand_llm_fallback": False,
+        "catalog_expand": False,
+        "catalog_llm": False,
         # 按节回填（2026-12-06）：专题问题命中被切碎的块时，沿 seq 补齐同一节
         "section_expand": True,
         # 页级回填（2026-12-07）：术语定位到整页后补进资料（page_index 的 L1+L4）

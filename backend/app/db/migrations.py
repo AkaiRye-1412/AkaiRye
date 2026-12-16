@@ -270,6 +270,33 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
         logger.info("迁移 v20 完成（manual.archived_at：手册归档维度）")
 
+    if 21 not in applied:
+        # 检索归因（2026-12-14，合并自远端 v18）：记录每一路召回了多少/多少落在范围内/
+        # 多少进池/多少进 prompt。列存 JSON，仅整体读写给报告脚本用，不按字段查询。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(rag_retrieval_log)")}
+        if "channels_json" not in cols:
+            conn.execute("ALTER TABLE rag_retrieval_log ADD COLUMN channels_json TEXT")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(21, 'retrieval_log_channels', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v21 完成（检索日志增加 channels_json 列：每路召回归因）")
+
+    if 22 not in applied:
+        # 去掉仓库置顶（2026-12-15，合并自远端 v19）：仓库卡片「置顶」改为「打开文件夹」，
+        # display 只剩 normal/hidden 两态。旧库先把 pin 归为 normal，
+        # 再重建表收紧 CHECK 约束（SQLite 不能直接修改 CHECK）。
+        _migrate_v22_git_repo_drop_pin(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "(22, 'git_repo_drop_pin', ?)",
+            (_utcnow(),),
+        )
+        conn.commit()
+        logger.info("迁移 v22 完成（git_repo 去掉 pin 置顶态）")
+
 
 # v16：目录索引。source 记来源（outline=PDF 书签 / heading=正文标题派生），
 # 排查「某本目录为什么不对」时要先看它走的是哪一条。
@@ -544,6 +571,55 @@ def _migrate_v17_git_repo_worktree_columns(conn: sqlite3.Connection) -> None:
         if name not in existing:
             conn.execute(f"ALTER TABLE git_repo ADD COLUMN {name} {decl}")
     # 旧行为 NULL：下次刷新由 read_status 填充
+
+
+def _migrate_v22_git_repo_drop_pin(conn: sqlite3.Connection) -> None:
+    """v22（合并自远端 v19）：git_repo 去掉 pin 置顶态，display CHECK 收紧为 ('normal','hidden')。
+
+    SQLite 不能直接修改 CHECK 约束，只能按「建新表 → 拷数据 → 换名」重建。
+    旧 pin 记录视为 normal（置顶功能已删除，排序回到按路径）；重建在单事务内完成，
+    中途失败整体回滚，不会丢数据。
+    """
+    conn.execute(
+        """
+        CREATE TABLE git_repo_new (
+            path            TEXT PRIMARY KEY,
+            display         TEXT NOT NULL DEFAULT 'normal' CHECK (display IN ('normal','hidden')),
+            refreshed_at    TEXT,
+            branch          TEXT,
+            ahead           INTEGER,
+            behind          INTEGER,
+            dirty           INTEGER,
+            last_commit     TEXT,
+            last_commit_at  TEXT,
+            error           TEXT,
+            remote_url      TEXT,
+            commit_count    INTEGER,
+            staged          INTEGER,
+            unstaged        INTEGER,
+            untracked       INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO git_repo_new (
+            path, display, refreshed_at, branch, ahead, behind, dirty,
+            last_commit, last_commit_at, error, remote_url, commit_count,
+            staged, unstaged, untracked
+        )
+        SELECT
+            path,
+            CASE WHEN display = 'pin' THEN 'normal' ELSE display END,
+            refreshed_at, branch, ahead, behind, dirty,
+            last_commit, last_commit_at, error, remote_url, commit_count,
+            staged, unstaged, untracked
+        FROM git_repo
+        """
+    )
+    conn.execute("DROP TABLE git_repo")
+    conn.execute("ALTER TABLE git_repo_new RENAME TO git_repo")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_git_repo_display ON git_repo (display)")
 
 
 def _migrate_v2_note_file_columns(conn: sqlite3.Connection) -> None:

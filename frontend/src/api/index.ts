@@ -10,7 +10,7 @@ export const systemApi = {
   status: () => http.get<SystemStatus>('/api/system/status'),
 }
 
-/** 品牌枚举（FR-RAG-13）：固定枚举 + 可停用，不做自由文本输入 */
+/** 产品（品牌）：由「数据库索引位置」文件夹派生，只读；enabled 保留字段恒为 1 */
 export interface Brand {
   name: string
   sort: number
@@ -23,9 +23,6 @@ export const configApi = {
   pickFolder: () => http.post<{ path: string; cancelled: boolean }>('/api/system/pick-folder', {}),
   save: (patch: Record<string, any>) => http.put<{ saved: string[] }>('/api/config', patch),
   brands: () => http.get<Brand[]>('/api/brands'),
-  addBrand: (name: string) => http.post<Brand>('/api/brands', { name }),
-  patchBrand: (name: string, body: { enabled?: boolean; sort?: number }) =>
-    http.patch<Brand>(`/api/brands/${encodeURIComponent(name)}`, body),
   testLlm: (body: { base_url: string; api_key: string; model: string; temperature?: number }) =>
     http.post<{ ok: boolean; latency_ms?: number; model?: string; reply?: string; error?: string }>(
       '/api/config/test-llm',
@@ -511,8 +508,8 @@ export const manualsApi = {
 
 /** ---------------- 代码仓库（M6 / FR-GIT） ---------------- */
 
-/** pin/normal/hidden 是用户可设的三态；removed 是「删除」留下的墓碑态，列表不会返回 */
-export type RepoDisplay = 'pin' | 'normal' | 'hidden' | 'removed'
+/** normal/hidden 是用户可设的两态；removed 是「删除」留下的墓碑态，列表不会返回 */
+export type RepoDisplay = 'normal' | 'hidden' | 'removed'
 
 export interface GitRepo {
   path: string
@@ -545,6 +542,11 @@ export const reposApi = {
     http.patch<GitRepo>(`/api/repos?path=${encodeURIComponent(path)}`, { display }),
   /** 从列表移除：后端只改 display='removed'（软删），磁盘文件不动，之后刷新也不会再加回来 */
   remove: (path: string) => http.delete<GitRepo>(`/api/repos?path=${encodeURIComponent(path)}`),
+  /** 用系统文件管理器打开仓库目录 */
+  openFolder: (path: string) =>
+    http.post<{ path: string; opened: boolean }>(
+      `/api/repos/open-folder?path=${encodeURIComponent(path)}`,
+    ),
 }
 
 /** ---------------- 终端（M5 / FR-TERM） ---------------- */

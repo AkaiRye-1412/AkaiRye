@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.services import indexer, query_expand, rag_service
+from app.services import catalog, indexer, query_expand, rag_service
 from app.ws.events import broker
 
 
@@ -268,6 +268,108 @@ def test_reindex_after_citations_does_not_break_fk(client, monkeypatch):
         conn.close()
 
 
+# ---- 引用落库字段契约（2026-12-15） ----------------------------------------------
+# 补齐路（示例/页级/目录）贡献的合成块字段比检索块少。示例补齐曾漏了 note_path，
+# _insert_citations 下标取值 KeyError，绕过「引用失败也保住正文」的降级，
+# 把已生成的回答兜底成「生成失败（model_error）：内部错误」（用户问「PCSuite 内的画圆程序」时复现）。
+
+def _seed_message(conn) -> int:
+    """建会话 + 一条 assistant 消息，返回消息 id（引用落库的挂载点）。"""
+    session_id = conn.execute(
+        "INSERT INTO rag_session (title, created_at, updated_at)"
+        " VALUES ('新会话', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')"
+    ).lastrowid
+    return conn.execute(
+        "INSERT INTO rag_message (session_id, role, content, model_id, created_at)"
+        " VALUES (?, 'assistant', '', 'fake-model', '2026-12-15T00:00:00Z')",
+        (session_id,),
+    ).lastrowid
+
+
+def test_example_backfill_rows_carry_citation_fields(client):
+    """示例补齐产出的合成块必须带 note_path 键（值为 None），可直接进引用落库。"""
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        now = "2026-12-15T00:00:00+00:00"
+        mid = conn.execute(
+            "INSERT INTO manual (name, path, size, file_mtime, status, progress, pages, updated_at)"
+            " VALUES ('CIRCLE 讲义', 'C:/tmp/circle.pdf', 1, 1, 'ready', 100, 80, ?)", (now,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO manual_page (manual_id, page, title, chars, content)"
+            " VALUES (?, 52, '2.5 CIRCLE', 400, ?)",
+            (mid, "2.5 CIRCLE\nSyntax: CIRCLE center_x center_y radius\nExample:\nCIRCLE 10 20 5"),
+        )
+        conn.commit()
+
+        chunks = [{
+            "id": 1, "manual_id": mid, "note_path": None, "source_type": "manual",
+            "title_path": "2.4 CIRCLE", "page": 50, "content": "CIRCLE draws a circle.",
+        }]
+        rows = rag_service._example_rows(conn, "CIRCLE 怎么画圆", chunks)
+        assert rows, "含 Example 的页应被示例补齐捞到"
+        for r in rows:
+            assert "note_path" in r and r["note_path"] is None
+
+        # 直接进引用落库：两条（原块 + 补齐块）都要写成功，不再 KeyError
+        message_id = _seed_message(conn)
+        rag_service._insert_citations(conn, message_id, chunks + rows)
+        conn.commit()
+        assert conn.execute(
+            "SELECT count(*) FROM rag_citation WHERE message_id=?", (message_id,)
+        ).fetchone()[0] == 1 + len(rows)
+    finally:
+        conn.close()
+
+
+def test_insert_citations_tolerates_missing_fields(client):
+    """块缺 note_path/title_path 等键时按缺省值落库，不再让整轮回答作废。"""
+    from app.db.database import connect
+
+    conn = connect()
+    try:
+        message_id = _seed_message(conn)
+        # 只有最小字段：模拟某个通道漏给键
+        rag_service._insert_citations(conn, message_id, [
+            {"source_type": "manual", "manual_id": 7, "page": 52, "content": "CIRCLE example"},
+        ])
+        conn.commit()
+        row = conn.execute(
+            "SELECT source_name, note_path, manual_id, chunk_id FROM rag_citation WHERE message_id=?",
+            (message_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["source_name"] and row["note_path"] is None
+        assert row["manual_id"] == 7 and row["chunk_id"] is None
+    finally:
+        conn.close()
+
+
+def test_citation_write_failure_keeps_generated_answer(client, monkeypatch):
+    """引用落库抛出任何异常（含字段缺失的 KeyError）都只降级为无标签，正文必须保住。"""
+    c, _, _ = client
+    s = c.post("/api/rag/sessions", json={}).json()
+
+    def fake_llm(conn, messages):
+        yield "调整 PID 参数即可 [1]。"
+
+    def broken_insert(conn, message_id, chunks):
+        raise KeyError("note_path")
+
+    monkeypatch.setattr(rag_service, "_llm_stream", fake_llm)
+    monkeypatch.setattr(rag_service, "_insert_citations", broken_insert)
+
+    ask = c.post("/api/rag/ask", json={"session_id": s["id"], "question": "张力波动",
+                                       "scope": {"mode": "all"}}).json()
+    msg = _wait_done(c, ask["message_id"])
+    assert msg["content"] == "调整 PID 参数即可 [1]。"    # 不再被兜底成「生成失败」
+    assert msg["citations"] == []
+    # 未配置 LLM 时 model_id 记为 (unknown)；关键是没落到兜底的 (error)
+    assert msg["model_id"] not in ("(error)", "(config-error)")
+
+
 def test_ask_no_hit_returns_not_found(client, monkeypatch):
     # 向量 KNN 恒有最近邻，"无命中"场景存在于 FTS-only 模式（未配置 embedding）
     monkeypatch.setattr(indexer, "_embed_texts", lambda conn, texts: None)
@@ -450,6 +552,85 @@ def test_context_memory_followup(client, monkeypatch):
     assert "本次检索未命中" in msgs[3]["content"]  # 无新资料提示
 
 
+# ---- 历史质量（2026-12-14） ----------------------------------------------------
+# 失败/无命中消息进历史会让模型沿用上一轮的「未找到」；历史角标与本轮资料编号
+# 不是同一套，原样回灌会串号。两条都在 _load_history 出口统一处理。
+
+def _seed_session(conn, rows: list[tuple]) -> tuple[int, int]:
+    """建一个会话并按顺序写消息，返回 (session_id, 最后一条消息 id)。"""
+    conn.execute(
+        "INSERT INTO rag_session (title, created_at, updated_at)"
+        " VALUES ('新会话', '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z')"
+    )
+    session_id = conn.execute("SELECT max(id) FROM rag_session").fetchone()[0]
+    last = 0
+    for role, content, model_id in rows:
+        last = conn.execute(
+            "INSERT INTO rag_message (session_id, role, content, model_id, created_at)"
+            " VALUES (?, ?, ?, ?, '2026-12-14T00:00:00Z')",
+            (session_id, role, content, model_id),
+        ).lastrowid
+    conn.commit()
+    return session_id, last
+
+
+def test_load_history_skips_failed_messages(client):
+    """失败/无命中消息不进历史：三支失败标记 + model_error 的正文前缀都要排除。"""
+    from app.db import database
+
+    c, _, _ = client  # 触发 DB 初始化（进程内库文件与迁移）
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [
+            ("user", "张力怎么调", None),
+            ("assistant", "调整 PID 到 0.8", "fake-model"),
+            ("user", "量子纠缠是什么", None),
+            ("assistant", "知识库中未找到相关依据。", "(no-hit)"),
+            ("user", "再问一次", None),
+            ("assistant", "生成失败：未配置 LLM 服务", "(config-error)"),
+            ("user", "还是不行", None),
+            ("assistant", "生成失败（model_error）：timeout", "fake-model"),
+            ("user", "内部错误", None),
+            ("assistant", "生成失败（model_error）：内部错误", "(error)"),
+            ("user", "本轮问题", None),
+        ])
+        history = rag_service._load_history(conn, sid, before)
+
+    # 只剩第一轮那对正常的 user/assistant；后续 user 提问保留（它们是真问题），
+    # 但对应的失败回答一条都不能进历史
+    assert "张力怎么调" in history[0]["content"]
+    assert "调整 PID" in history[1]["content"]
+    assert not any("未找到" in m["content"] or "生成失败" in m["content"] for m in history)
+    # assistant 只剩一条（正常那轮）
+    assert sum(1 for m in history if m["role"] == "assistant") == 1
+
+
+def test_load_history_strips_assistant_citations(client):
+    """历史里 assistant 的来源角标剥离；user 提问原样保留（提问里可能真带 [n]）。"""
+    from app.db import database
+
+    c, _, _ = client
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [
+            ("user", "张力波动见 [1] 的说法对吗", None),
+            ("assistant", "据 [1] 与 [2]，先调 PID [1][3]。", "fake-model"),
+            ("user", "再展开", None),
+        ])
+        history = rag_service._load_history(conn, sid, before)
+
+    assert history[0]["content"] == "张力波动见 [1] 的说法对吗"   # user 不动
+    assert history[1]["content"] == "据 与，先调 PID。"
+
+
+def test_load_history_zero_limit_returns_empty(client):
+    """history_turns=0：完全不带历史（设置页的「不记忆」档）。"""
+    from app.db import database
+
+    c, _, _ = client
+    with database.get_conn() as conn:
+        sid, before = _seed_session(conn, [("user", "张力", None)])
+        assert rag_service._load_history(conn, sid, before, limit=0) == []
+
+
 def test_no_hit_first_question_still_short_circuit(client, monkeypatch):
     """首问无命中且无历史：保持短路"未找到"（不浪费 LLM 调用）。"""
     monkeypatch.setattr(indexer, "_embed_texts", lambda conn, texts: None)
@@ -574,7 +755,7 @@ def test_cross_lingual_expand_recalls_english_manual(client):
     """中文提问要能捞到英文手册里的词条（2026-12-02 用户反馈的核心场景）。
 
     「回零方式」的 bigram 在英文正文里 0 命中，靠 query_expand 把概念翻成 homing
-    再走一路关键词召回；关掉开关则应当拿不到这块（证明命中的是扩展，不是巧合）。
+    再走一路关键词召回（该路恒开，无开关）。
     """
     from app.db.database import connect
 
@@ -609,15 +790,79 @@ def test_cross_lingual_expand_recalls_english_manual(client):
         hit = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
         contents = [ch["content"] for ch in hit["chunks"]]
         assert any("Homing Method" in x for x in contents), "中文「回零方式」应命中英文 Homing Methods"
-
-        # 关掉跨语言扩展 → 中文 bigram 在英文正文命中不了，这块进不来
-        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": False}})
-        query_expand.clear_cache()
-        off = rag_service.retrieve(conn, "ACS中的回零方式", {"mode": "brand", "brands": ["ACS"]}, **kw)
-        assert not any("Homing Method" in (ch["content"] or "") for ch in off["chunks"])
-        c.put("/api/config", json={"retrieval": {"cross_lingual_expand": True}})
     finally:
         conn.close()
+        query_expand.clear_cache()
+
+
+def test_parallel_prefetch_matches_serial(client, monkeypatch):
+    """并行预取与串行必须给出同样的结果（并行只是为了省那 2~4s 等待，不是换算法）。
+
+    真实链路传 conn_factory 时，术语表未命中会走 `_expand_and_catalog_parallel`；
+    评测脚本/单测传单连接走串行。两条路若分叉，评测集就失去了对线上行为的代表性。
+    """
+    from app.db.database import connect  # noqa: F401 —— 复用 conftest 已配置的临时库
+    from app.db import database
+
+    # 用假 LLM：扩展与选章节都可控，避免真的联网、也让等待可以人为拉长验证重叠
+    monkeypatch.setattr(query_expand, "llm_terms", lambda c, t: ["homing", "HOMEDEF"])
+    monkeypatch.setattr(catalog, "_ask_llm", lambda c, t: ["A1"])
+
+    conn = connect()
+    try:
+        manual_id = conn.execute(
+            "INSERT INTO manual (path, name, brand, status, updated_at)"
+            " VALUES ('/tmp/par.pdf', 'ACS Manual', 'ACS', 'ready', '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        rows = [
+            ("2.2 Predefined Homing Methods",
+             "Table 4-2. Homing Methods\n1 Homing Method 1: Homing on the negative limit switch", 31),
+            ("2.3 Gain Tuning", "The position loop gain KP is tuned by the autotuning routine.", 40),
+        ]
+        now = "2026-01-01T00:00:00Z"
+        for seq, (title, body, page) in enumerate(rows):
+            cur = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (manual_id, seq, title, page, body, f"h{seq}", now),
+            )
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"{title}\n{body}", cur.lastrowid))
+        # 凑够 MIN_ENTRIES，否则 catalog 直接判「无章节结构」
+        for i in range(12):
+            cur = conn.execute(
+                "INSERT INTO chunk (source_type, manual_id, seq, title_path, page, content,"
+                " content_hash, model_id, dim, status, indexed_at)"
+                " VALUES ('manual', ?, ?, ?, ?, ?, ?, 'test', 0, 'ready', ?)",
+                (manual_id, 10 + i, f"3.{i + 1} Filler Section {i}", 50 + i,
+                 f"filler body {i}", f"f{i}", now),
+            )
+            conn.execute("INSERT INTO chunk_fts (tokens, chunk_id) VALUES (?, ?)",
+                         (f"3.{i + 1} Filler Section {i}\nfiller body {i}", cur.lastrowid))
+        conn.commit()
+
+        kw = dict(top_k=4, min_similarity=0, rerank={"enabled": False})
+
+        def ids_of(res):
+            return [c["id"] for c in res["chunks"]]
+
+        catalog.clear_cache()
+        query_expand.clear_cache()
+        serial = rag_service.retrieve(conn, "位置触发怎么配置", {"mode": "all"}, **kw)
+
+        catalog.clear_cache()
+        query_expand.clear_cache()
+        parallel = rag_service.retrieve(
+            conn, "位置触发怎么配置", {"mode": "all"}, conn_factory=database.connect, **kw)
+
+        assert ids_of(serial) == ids_of(parallel), "并行与串行的命中集合必须一致"
+        assert serial["expanded"] == parallel["expanded"]
+        assert [s["title"] for s in serial["catalog"]] == \
+               [s["title"] for s in parallel["catalog"]]
+    finally:
+        conn.close()
+        catalog.clear_cache()
         query_expand.clear_cache()
 
 
@@ -1021,3 +1266,46 @@ def test_lowercase_command_name_resolved_from_entry_titles(client):
         assert rag_service._focus_query("ACS中的master", conn) == "master"
     finally:
         conn.close()
+
+
+# ---- 来源分层与权威基准（A/B，2026-12-15 融合 Wiki 口径） ---------------------
+
+def test_is_technical_question_rules(client):
+    """技术类判定：资料含手册块 / 问句含品牌 / 命令名 / 技术词 → True；日常问答 → False。"""
+    note_chunk = {"id": 1, "source_type": "note", "note_path": "星河纸业-复卷机.md"}
+    manual_chunk = {"id": 2, "source_type": "manual", "manual_id": 3,
+                    "manual_name": "ACSPL", "page": 10}
+    # 资料含手册块 → 技术类（即使问句本身没有技术词）
+    assert rag_service._is_technical_question("这个怎么弄", [manual_chunk])
+    # 纯笔记资料 + 日常问句 → 非技术类
+    assert not rag_service._is_technical_question("安图生物 有哪些记录", [note_chunk])
+    # 问句含品牌 / 命令名 / 技术词 → 技术类
+    assert rag_service._is_technical_question("ACS 回零方式", [note_chunk])
+    assert rag_service._is_technical_question("PE_G 是什么", [note_chunk])
+    assert rag_service._is_technical_question("张力波动怎么调参数", [note_chunk])
+    # 无资料时：普通闲聊仍非技术类
+    assert not rag_service._is_technical_question("今天天气怎么样", [])
+
+
+def test_build_prompt_tech_suffix(client):
+    """技术类问题：system 追加来源分层与权威基准规则；非技术类不追加。"""
+    manual_chunk = {
+        "id": 2, "source_type": "manual", "manual_id": 3, "manual_name": "ACSPL",
+        "page": 10, "title_path": "2.6.3 MASTER", "content": "MASTER defines motion",
+    }
+    note_chunk = {"id": 1, "source_type": "note", "note_path": "星河纸业-复卷机.md",
+                  "title_path": "复卷机", "content": "张力波动大"}
+    tech = rag_service._build_prompt("MASTER 指令怎么用", [manual_chunk, note_chunk])
+    sys_tech = tech[0]["content"]
+    assert "来源分层" in sys_tech and "权威基准" in sys_tech
+    assert "手册原文" in sys_tech and "理论推导" in sys_tech and "我的猜测" in sys_tech
+    assert "禁止编造" in sys_tech  # 原规则保留
+    user_tech = tech[-1]["content"]
+    # 来源标签：手册标「权威基准」，笔记标「参考，非手册原文」
+    assert "来源：手册《ACSPL》 第 10 页（权威基准）" in user_tech
+    assert "来源：笔记 星河纸业-复卷机.md（参考，非手册原文）" in user_tech
+
+    daily = rag_service._build_prompt("安图生物 有哪些记录", [note_chunk])
+    assert "来源分层" not in daily[0]["content"]
+    assert "权威基准" not in daily[0]["content"]
+    assert "（参考，非手册原文）" in daily[-1]["content"]  # 标签仍带，供模型识别来源

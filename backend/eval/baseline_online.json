@@ -1,0 +1,778 @@
+{
+  "summary": {
+    "total": 34,
+    "manual_note_total": 30,
+    "hit": 30,
+    "hit_rate": 1.0,
+    "hit_at_1": 21,
+    "hit_at_3": 24,
+    "mrr": 0.782063492063492,
+    "web_total": 4,
+    "web_ok": 4,
+    "avg_ms": 5305.588235294118
+  },
+  "top_k": 8,
+  "offline": false,
+  "samples": [
+    {
+      "id": "acs-homing",
+      "kind": "manual",
+      "question": "ACS 回零方式有哪些",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 10,
+      "elapsed_ms": 9540,
+      "expanded": [
+        "homing",
+        "homing method",
+        "HOMEDEF",
+        "datum"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 1,
+      "hit": true
+    },
+    {
+      "id": "acs-settlea",
+      "kind": "manual",
+      "question": "ACS 的 SETTLEA 取值范围是多少",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 5,
+      "elapsed_ms": 6509,
+      "expanded": [
+        "SETTLEA",
+        "settling time",
+        "position settling"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 4,
+      "hit": true
+    },
+    {
+      "id": "acs-jog",
+      "kind": "manual",
+      "question": "ACS 的 JOG 指令怎么用",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 6,
+      "elapsed_ms": 6329,
+      "expanded": [
+        "JOG",
+        "jog operation",
+        "jog mode"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 3,
+      "hit": true
+    },
+    {
+      "id": "acs-etype",
+      "kind": "manual",
+      "question": "ACS 反馈类型有哪些",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 9,
+      "elapsed_ms": 4425,
+      "expanded": [
+        "E_TYPE",
+        "encoder type",
+        "feedback type",
+        "E2_TYPE"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "acs-gear",
+      "kind": "manual",
+      "question": "ACS 电子齿轮比怎么设置",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 10,
+      "elapsed_ms": 4286,
+      "expanded": [
+        "electronic gear",
+        "gear ratio",
+        "reduction ratio"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 6,
+      "hit": true
+    },
+    {
+      "id": "acs-limit",
+      "kind": "manual",
+      "question": "ACS 限位开关怎么接",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 11,
+      "elapsed_ms": 3931,
+      "expanded": [
+        "limit switch",
+        "hard stop",
+        "limit",
+        "LLIMIT"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 2,
+      "hit": true
+    },
+    {
+      "id": "acs-error",
+      "kind": "manual",
+      "question": "ACS 报错怎么看",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 14,
+      "elapsed_ms": 3507,
+      "expanded": [
+        "error code",
+        "alarm",
+        "fault",
+        "error"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 3,
+      "hit": true
+    },
+    {
+      "id": "acs-peg",
+      "kind": "manual",
+      "question": "位置触发怎么配置",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 20,
+      "elapsed_ms": 1607,
+      "expanded": [
+        "PEG",
+        "position event",
+        "position compare",
+        "ASSIGNPEG",
+        "STARTPEG"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "acs-interp",
+      "kind": "manual",
+      "question": "ACS 插补运动 PT 和 PVT 有什么区别",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 13,
+      "elapsed_ms": 1137,
+      "expanded": [
+        "interpolation",
+        "linear",
+        "arc"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 6,
+      "hit": true
+    },
+    {
+      "id": "acs-fullcloseloop",
+      "kind": "manual",
+      "question": "ACS 全闭环怎么配置",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "ACS"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 7,
+      "elapsed_ms": 3646,
+      "expanded": [
+        "dual loop",
+        "full closed loop",
+        "SLVRAT"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-jog",
+      "kind": "manual",
+      "question": "Agito 的 JOG 怎么用",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 7,
+      "elapsed_ms": 6165,
+      "expanded": [
+        "jog operation",
+        "jog speed",
+        "JOG command"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-homing",
+      "kind": "manual",
+      "question": "Agito 回零步骤是什么",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 16,
+      "elapsed_ms": 4401,
+      "expanded": [
+        "homing",
+        "homing method",
+        "HOMEDEF",
+        "datum"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-gantry",
+      "kind": "manual",
+      "question": "Agito 龙门怎么调试",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 12,
+      "elapsed_ms": 4632,
+      "expanded": [
+        "gantry",
+        "multi-axis",
+        "master slave",
+        "sync"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-force",
+      "kind": "manual",
+      "question": "Agito 力控怎么设置",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 19,
+      "elapsed_ms": 6619,
+      "expanded": [
+        "force control",
+        "torque limit",
+        "force control gain"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-modbus",
+      "kind": "manual",
+      "question": "Agito 的 Modbus 通讯地址怎么对应",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 7,
+      "elapsed_ms": 6542,
+      "expanded": [
+        "Modbus register address",
+        "object dictionary index",
+        "PDO mapping",
+        "communication parameter"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "agito-errcomp",
+      "kind": "manual",
+      "question": "Agito 误差补偿怎么设置",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "Agito"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 16,
+      "elapsed_ms": 6014,
+      "expanded": [
+        "backlash compensation",
+        "error compensation",
+        "compensation amount",
+        "pitch error compensation"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-yigao",
+      "kind": "note",
+      "question": "易高有什么问题",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 9,
+      "elapsed_ms": 23662,
+      "expanded": [
+        "ELGO",
+        "ELGO Electronic"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-juguang",
+      "kind": "note",
+      "question": "炬光光通讯那边有什么记录",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 15,
+      "elapsed_ms": 16305,
+      "expanded": [
+        "position latch",
+        "touch probe",
+        "mark input"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-antu",
+      "kind": "note",
+      "question": "安图生物追焦 AIN 波动怎么处理",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 14,
+      "elapsed_ms": 7026,
+      "expanded": [
+        "AIN fluctuation",
+        "analog input filter",
+        "focus tracking",
+        "analog input noise"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-changfeng",
+      "kind": "note",
+      "question": "长峰机电军工 mphase 变化怎么排查",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 12,
+      "elapsed_ms": 7227,
+      "expanded": [
+        "MPHASE",
+        "motor phase",
+        "phase sequence",
+        "phase loss"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-xinhui",
+      "kind": "note",
+      "question": "芯晖半导体 Notch 边缘检测",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 14,
+      "elapsed_ms": 4411,
+      "expanded": [
+        "notch edge detection",
+        "wafer notch detection",
+        "edge detection sensor"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-jukang",
+      "kind": "note",
+      "question": "聚康 3D 打印的问题",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 8,
+      "elapsed_ms": 5226,
+      "expanded": [
+        "Jukang",
+        "layer shift",
+        "step loss"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-kairui",
+      "kind": "note",
+      "question": "科瑞锂电龙门撞机报警 FB1",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 6,
+      "elapsed_ms": 1087,
+      "expanded": [
+        "error code",
+        "alarm",
+        "fault",
+        "error",
+        "gantry",
+        "multi-axis",
+        "master slave",
+        "sync"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-zhuohong",
+      "kind": "note",
+      "question": "卓宏机床 MSPeed 改不了",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 6,
+      "elapsed_ms": 4455,
+      "expanded": [
+        "MSPeed",
+        "parameter modification",
+        "write protection"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-zhongtewei",
+      "kind": "note",
+      "question": "中特微平台震动怎么排查",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 6,
+      "elapsed_ms": 5062,
+      "expanded": [
+        "vibration suppression",
+        "mechanical resonance",
+        "notch filter",
+        "resonance suppression"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-huanxiang",
+      "kind": "note",
+      "question": "换相怎么调",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 11,
+      "elapsed_ms": 952,
+      "expanded": [
+        "commutation",
+        "phase",
+        "commutation offset"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-blackbox",
+      "kind": "note",
+      "question": "黑匣子功能怎么用",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 7,
+      "elapsed_ms": 4351,
+      "expanded": [
+        "black box function",
+        "black box recorder",
+        "waveform trace",
+        "alarm history"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "note-ethercat",
+      "kind": "note",
+      "question": "EtherCAT 的 PDO 是什么",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 11,
+      "elapsed_ms": 3491,
+      "expanded": [
+        "EtherCAT PDO",
+        "PDO mapping",
+        "RxPDO TxPDO"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 6,
+      "hit": true
+    },
+    {
+      "id": "note-python",
+      "kind": "note",
+      "question": "Python 里怎么定义变量",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 9,
+      "elapsed_ms": 4688,
+      "expanded": [
+        "variable assignment",
+        "assignment statement",
+        "Python variable"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": 1,
+      "hit": true
+    },
+    {
+      "id": "mixed-acs-gaochuang-jog",
+      "kind": "mixed",
+      "question": "ACS 和高创的 JOG 有什么区别",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 10,
+      "elapsed_ms": 561,
+      "expanded": [],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": 0,
+      "hit": true
+    },
+    {
+      "id": "web-gaochuang-e01",
+      "kind": "web",
+      "question": "高创 CDHD 报警 E01 怎么处理",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "高创"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 0,
+      "elapsed_ms": 1636,
+      "expanded": [
+        "error code",
+        "alarm",
+        "fault",
+        "error"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": null,
+      "hit": true,
+      "web_fallback": "捞到别的设备"
+    },
+    {
+      "id": "web-zhengyundong-zbasic",
+      "kind": "web",
+      "question": "正运动 ZBasic 编程手册在哪",
+      "scope": {
+        "mode": "brand",
+        "brands": [
+          "正运动"
+        ],
+        "brand_source": "question"
+      },
+      "chunks": 0,
+      "elapsed_ms": 3534,
+      "expanded": [
+        "ZBasic",
+        "programming manual",
+        "ZBasic programming guide"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": true,
+      "rank": null,
+      "hit": true,
+      "web_fallback": "捞到别的设备"
+    },
+    {
+      "id": "web-zhengzhou-food",
+      "kind": "web",
+      "question": "郑州有什么好吃的",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 8,
+      "elapsed_ms": 5974,
+      "expanded": [],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": null,
+      "hit": true,
+      "web_fallback": "证据过弱"
+    },
+    {
+      "id": "web-panasonic-a6l",
+      "kind": "web",
+      "question": "松下 A6L 编码器报警代码是多少",
+      "scope": {
+        "mode": "all"
+      },
+      "chunks": 3,
+      "elapsed_ms": 1452,
+      "expanded": [
+        "error code",
+        "alarm",
+        "fault",
+        "error"
+      ],
+      "vector_used": true,
+      "reranked": false,
+      "topical": false,
+      "rank": null,
+      "hit": true,
+      "web_fallback": "捞到别的设备"
+    }
+  ]
+}

@@ -29,10 +29,29 @@ def test_config_masked() -> None:
             assert "api_key_set" in body
 
 
-def test_brands_seeded() -> None:
+def test_brands_derived_from_db_roots() -> None:
+    """产品列表由「数据库索引位置」文件夹派生，缺失的品牌「高创」继续由数据兜底。
+
+    这是 v8 预置枚举撤掉后的新口径（2026-12-13 用户确认）：E:\\ACS → ACS、
+    E:\\Agito\\Agito使用手册 → Agito；E:\\catalog 不产生产品，但其下的高创手册
+    仍在 manual.brand 里，所以高创不能从列表里消失（否则下次扫描会被洗成未分类）。
+    """
     with _client() as client:
-        # v8 迁移预置四项枚举，设置页与手册筛选共用
-        resp = client.get("/api/brands")
-        assert resp.status_code == 200
-        names = {b["name"] for b in resp.json()}
-        assert {"高创", "ACS", "正运动", "Agito"} <= names
+        client.put("/api/config", json={
+            "paths": {"db_roots": ["E:/ACS", "E:/Agito/Agito使用手册", "E:/catalog"]},
+        })
+        # 尚无手册：只列文件夹派生的两个
+        names = [b["name"] for b in client.get("/api/brands").json()]
+        assert names == ["ACS", "Agito"]
+        from app.db import database
+        conn = database.connect()
+        try:
+            conn.execute(
+                "INSERT INTO manual (path, name, brand, status, updated_at)"
+                " VALUES ('E:/catalog/ASD/CASD-EC.pdf', 'CASD-EC', '高创', 'ready', '2026-12-13T00:00:00Z')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        names = [b["name"] for b in client.get("/api/brands").json()]
+        assert names == ["ACS", "Agito", "高创"]

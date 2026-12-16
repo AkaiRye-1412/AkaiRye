@@ -153,7 +153,7 @@ def root_of(conn, path: Path) -> Path | None:
 
 
 def brands(conn) -> list[str]:
-    """品牌枚举（FR-RAG-13）：以 brand 表为可配置源，空表回落到内置四项。"""
+    """产品（品牌）列表（FR-RAG-13）：由「数据库索引位置」文件夹派生（2026-12-13）。"""
     return branding.known_brands(conn)
 
 
@@ -186,7 +186,9 @@ def scan(conn, *, probe_new: bool = True) -> dict:
     if not roots:
         # 统一抛 PdfRootError（未配置 / 不存在），调用方语义不变
         pdf_root(conn)
-    known = brands(conn)
+    # 打标用识别词汇表（内置四项 + 别名规范名），不是产品列表视图：
+    # 高创手册放在 E:\catalog\ASD（该目录没有品牌文件夹），下次扫描也不能被洗成未分类。
+    known = branding.recognition_brands()
     existing = {r["path"]: dict(r) for r in conn.execute("SELECT * FROM manual").fetchall()}
 
     added = updated = invalid = removed = 0

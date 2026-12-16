@@ -2,7 +2,7 @@
 /**
  * M6 代码仓库（FR-GIT-01~06 · 三期）：
  *
- * 只读展示本地 git 仓库状态：自动发现、置顶/隐藏、分支/未提交/领先落后/最近提交。
+ * 只读展示本地 git 仓库状态：自动发现、隐藏/打开文件夹、分支/未提交/领先落后/最近提交。
  * - 不提供 commit / push / pull / 切分支（FR-GIT-05）：写操作走「在此目录打开终端」；
  * - 状态由后端后台线程定期刷新（FR-GIT-03，每 30 分钟），本页也提供手动刷新；
  * - 仓库根目录在「设置」页配置（1~3 个，`paths.code_roots`）。
@@ -32,7 +32,6 @@ const visible = computed(() => repos.value)
 const hiddenCount = computed(() => hiddenRepos.value.length)
 
 const dirtyTotal = computed(() => repos.value.reduce((s, r) => s + (r.dirty ?? 0), 0))
-const pinCount = computed(() => repos.value.filter((r) => r.display === 'pin').length)
 
 /* ---------------- 数据加载 ---------------- */
 
@@ -134,6 +133,14 @@ async function removeRepo(repo: GitRepo) {
 function openTerminal(repo: GitRepo) {
   // FR-TERM-06 / FR-GIT：在仓库目录打开终端（终端页读 ?cwd= 新建标签）
   router.push({ path: '/terminal', query: { cwd: repo.path } })
+}
+
+async function openFolder(repo: GitRepo) {
+  try {
+    await reposApi.openFolder(repo.path)
+  } catch (e) {
+    ui.toast('error', `打开文件夹失败：${(e as Error).message}`)
+  }
 }
 
 function openSettings() {
@@ -334,13 +341,10 @@ onBeforeUnmount(() => {
           v-for="r in visible"
           :key="r.path"
           class="card rp-card"
-          :class="[`st-${repoStateKind(r)}`, { pinned: r.display === 'pin', missing: !r.exists }]"
+          :class="[`st-${repoStateKind(r)}`, { missing: !r.exists }]"
         >
           <header class="rp-card-head">
             <div class="rp-card-title">
-              <span v-if="r.display === 'pin'" class="rp-pin-ic" title="已置顶">
-                <Icon name="zap" :size="11" />
-              </span>
               <Icon name="folder" :size="15" class="rp-folder-ic" />
               <span class="rp-name">{{ r.name }}</span>
               <span class="rp-branch">
@@ -359,21 +363,9 @@ onBeforeUnmount(() => {
                   <Icon name="terminal" :size="13" />
                   <span>打开终端</span>
                 </button>
-                <button
-                  v-if="r.display !== 'pin'"
-                  class="btn ghost sm"
-                  title="置顶常用仓库"
-                  @click="setDisplay(r, 'pin')"
-                >
-                  <Icon name="zap" :size="13" /><span>置顶</span>
-                </button>
-                <button
-                  v-else
-                  class="btn ghost sm"
-                  title="取消置顶"
-                  @click="setDisplay(r, 'normal')"
-                >
-                  <Icon name="minusCircle" :size="13" /><span>取消置顶</span>
+                <button class="btn ghost sm" title="在资源管理器中打开项目文件夹" @click="openFolder(r)">
+                  <Icon name="folder" :size="13" />
+                  <span>打开文件夹</span>
                 </button>
                 <button
                   class="rp-hide"
@@ -550,7 +542,6 @@ onBeforeUnmount(() => {
 .rp-list { display: flex; flex-direction: column; gap: 10px; }
 
 .rp-card { padding: 14px 16px 10px; transition: border-color 0.14s, box-shadow 0.14s; }
-.rp-card.pinned { border-color: rgba(98, 80, 214, 0.34); }
 .rp-card.missing { opacity: 0.62; }
 
 .rp-card-head {
@@ -561,23 +552,13 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 .rp-card-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
-/* 头部右侧：状态文字 + 操作按钮组（打开终端/置顶/隐藏） */
+/* 头部右侧：状态文字 + 操作按钮组（打开终端/打开文件夹/隐藏） */
 .rp-head-right {
   display: flex;
   align-items: center;
   gap: 10px;
   margin-left: auto;
   flex-wrap: wrap;
-}
-.rp-pin-ic {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--violet-soft);
-  color: var(--violet);
-  display: grid;
-  place-items: center;
-  flex: none;
 }
 .rp-folder-ic { color: var(--muted-2); flex: none; }
 .rp-name {

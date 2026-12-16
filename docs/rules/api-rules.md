@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 版本 | v1.2（2026-11-26 新增 llm_not_configured 错误码：翻译等 LLM 功能未配置时引导设置页） |
+| 版本 | v1.3（2026-12-15 依据实现同步：topic 增 repo.changed、rag.stream 增 reasoning、错误码补充、三期已落位） |
 | 创建日期 | 2026-11-25 |
 | 适用范围 | 本项目全部 REST 接口与 WebSocket 事件契约的设计、实现与变更 |
-| 上游依据 | 《02.整体架构设计.md》v1.0（D1~D13，含"WebSocket 为主"选型与"接入层仅监听 127.0.0.1"约束）；《03.数据库设计.md》；《项目需求文档.md》v1.1 |
+| 上游依据 | 《02.整体架构设计.md》v1.2；《03.数据库设计.md》v1.2；《04.API设计.md》v0.7；《项目需求文档.md》v1.2 |
 | 强制力 | 涉及 API 设计或修改时，必须先阅读并遵守本规则；与本规则冲突的实现一律以本规则为准，修改规则需更新版本号并在变更记录注明 |
 
 ---
@@ -36,8 +36,8 @@
 ## 3. WebSocket 规范
 
 1. **连接划分**（对应 02 文档 D 系列"WebSocket 为主"选型）：
-   - `/ws/events`——全局唯一状态通道：服务端推送 + 客户端上下文上报（本次交付范围唯一 WS）；
-   - `/ws/terminal/{tab_id}`——终端字节流通道（**三期**，本期不实现，仅预留）；
+   - `/ws/events`——全局唯一状态通道：服务端推送 + 客户端上下文上报；
+   - `/ws/terminal/{tab_id}`——终端字节流通道（**已落位**，JSON 帧：cwd/output/builtin/exit/error 与 input/resize/ping/pong）；
 2. **消息包络**：所有 WS 消息为 JSON：`{ "topic", "type", "payload" }`；`topic` 为事件域（见第 4 节枚举），`type` 为 `event`（服务端推送）/`report`（客户端上报）/`error`；
 3. **单向语义**：events 通道上服务端→客户端为推送；客户端→服务端**仅允许**上下文上报（`context.report`），不允许经 WS 触发业务动作（业务动作一律走 REST，保证可审计）；
 4. **重连与对账**：断线重连后，客户端必须**全量对账**——重新拉取受影响资源的 REST 快照（如 `GET /api/ingest/tasks`、`GET /api/notes`），WS 推送只做"提示刷新"，不作为唯一数据来源；RAG 回答流丢失的兜底见第 4 节 `rag.stream` 说明；
@@ -52,10 +52,11 @@
 | `index.updated` | 推送 | path、indexed_status、last_error（失败可见可重试） | FR-RAG-03 |
 | `ingest.progress` | 推送 | task_id、manual_id、status、progress、error | FR-RAG-08 |
 | `manual.updated` | 推送 | manual_id、status、progress（状态机 8 态广播） | FR-RAG-08~10 |
-| `rag.stream` | 推送 | message_id、delta（增量文本）、done（bool）；**断线兜底**：done 后可按 message_id 经 REST 补拉完整回答与引用 | FR-RAG-16 |
-| `config.updated` | 推送 | 变更的配置 key 列表（不含值，值经 REST 拉取） | FR-CFG 热生效 |
+| `rag.stream` | 推送 | message_id、delta（增量文本）、done（bool）、**reasoning**（思考型模型思维链，可选）；**断线兜底**：done 后可按 message_id 经 REST 补拉完整回答与引用 | FR-RAG-16 / 20 |
+| `config.updated` | 推送 | 变更的配置 key 列表（不含值）+ `embedding_model_changed:{old,new}`（换模型时后端清旧索引） | FR-CFG 热生效 |
 | `backup.done` | 推送 | backup_id、status | OQ-10 |
-| `context.report` | 上报 | 当前打开笔记的 path/customer/project（RAG 自动感知上下文，客户端切换笔记时上报） | FR-RAG-18 |
+| `repo.changed` | 推送 | Git watchdog 捕获 `.git` 变更后自动刷新完的仓库摘要 | FR-GIT-03 |
+| `context.report` | 上报 | 当前打开笔记/手册的 path/customer/project/manualId（RAG 自动感知上下文，客户端切换时上报） | FR-RAG-18 |
 
 ## 5. 错误码枚举（error.code）
 
@@ -71,9 +72,16 @@
 | `config_invalid` | 422 | 配置值校验失败（Pydantic） |
 | `llm_not_configured` | 400 | 需要 LLM 的功能被调用，但 `config.llm` 的 base_url/model 未配置（前端据此引导到设置页） |
 | `path_outside_root` | 400 | 请求路径越出配置根目录（防目录穿越，安全项） |
-| `model_error` | 502 | 云端 LLM/Embedding 调用失败（含超时、鉴权失败，detail 区分） |
-| `parse_error` | 500 | MinerU 解析失败（入库任务 error 字段同步记录） |
+| `model_error` | 502 | LLM/Embedding 调用失败（含超时、鉴权失败，detail 区分） |
+| `parse_error` | 500 | PDF 解析失败（PyMuPDF/入库任务 error 字段同步记录） |
+| `file_gone` | 410 | PDF 原文件已丢失（路径失效，需重新定位） |
+| `git_unavailable` | 503 | Git 命令不可用（未安装/未配置代码根） |
+| `picker_unavailable` / `picker_busy` | 501 / 409 | 系统文件夹选择框不可用 / 正被占用 |
+| `file_too_large` / `unsupported_type` | 400 | 附件/壁纸上传超限或类型不在白名单 |
+| `empty_file` | 400 | 附件上传空文件 |
 | `internal_error` | 500 | 兜底 |
+
+> 实现中各模块还存在若干细粒度 code（如 `path_invalid`、`note_not_found`、`draft_not_found`、`batch_state`、`cleanup_unresolved`、`vault_not_configured` 等），语义与上表一致；以 `backend/app/api/*.py` 实际抛出为准，新增时回填本表。
 
 ## 6. 特殊端点约定
 
@@ -101,3 +109,4 @@
 | v1.0 | 2026-11-25 | 首次创建：通用约定、REST/WS 规范、topic 枚举、错误码、脱敏与路径安全 |
 | v1.1 | 2026-11-25 | 评审整改：新增 `edit_conflict` 错误码（FR-NOTE-05 冲突保存）；manual 状态枚举对齐为 8 态（Q-15，新增 discovered） |
 | v1.2 | 2026-11-26 | 新增 `llm_not_configured` 错误码（翻译卡片等依赖 LLM 的功能在未配置时返回 400，前端引导设置页） |
+| v1.3 | 2026-12-15 | 依据实现同步：`/ws/terminal` 已落位；topic 增 `repo.changed`、`rag.stream` 增 `reasoning`、`config.updated` 增 `embedding_model_changed`；错误码补 `file_gone`/`git_unavailable`/`picker_*`/`file_too_large`/`unsupported_type`/`empty_file` 等 |

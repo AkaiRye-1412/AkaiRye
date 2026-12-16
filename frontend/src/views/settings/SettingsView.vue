@@ -17,6 +17,7 @@ import {
   reposApi,
   searchApi,
   wallpaperApi,
+  type Brand,
   type KbStats,
   type OllamaModel,
   type WallpaperItem,
@@ -216,7 +217,10 @@ const ROOT_GROUPS: {
     key: 'db_roots',
     label: '数据库索引位置',
     icon: 'database',
-    hint: '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。品牌按文件夹名自动识别，如「ACS资料」下的文档都算 ACS。',
+    // 产品名从这些文件夹派生（2026-12-13）：文件夹名命中品牌别名即成为一个产品
+    hint:
+      '知识库要解析的资料目录：其中的 Markdown 自动进索引；PDF 也只有在这些目录里才能入库（手册页可浏览全部 PDF）。' +
+      '产品名也由这些文件夹派生——如 E:\\ACS 即「ACS」、E:\\Agito\\Agito使用手册 即「Agito」。',
     placeholder: 'D:\\KnowledgeBase',
   },
   {
@@ -486,6 +490,9 @@ const showEmbKey = ref(false)
 
 // ---- 页面数据 --------------------------------------------------------------
 
+/** 产品（品牌）列表：派生自「数据库索引位置」文件夹。
+ * 设置页自身不展示，保存索引位置后刷新一次，保证后续页面读到的是新口径。 */
+const brands = ref<Brand[]>([])
 const kbStats = ref<KbStats | null>(null)
 const dbLoc = ref<{
   dir: string
@@ -817,6 +824,16 @@ async function refreshSide() {
   if (s[0].status === 'fulfilled') kbStats.value = s[0].value
 }
 
+async function refreshBrands() {
+  try {
+    brands.value = await configApi.brands()
+  } catch {
+    brands.value = []
+  }
+}
+
+/** 索引位置保存后产品名可能变了：静默刷新一次，供设置页自身展示（无展示则跳过） */
+
 onMounted(loadPage)
 
 // ---- 保存 ------------------------------------------------------------------
@@ -902,7 +919,9 @@ async function saveAll() {
 
     // 以服务端返回为准重建表单（掩码密钥会被清掉，维度等读回）
     await configStore.load()
-    await refreshDbLocation()
+    // 索引位置变了 → 产品名（文件夹派生）可能跟着变：刷新列表但不在设置页展示，
+    // 保证保存后其它页面（手册筛选、笔记品牌选择）拉到的已是新口径。
+    await Promise.all([refreshDbLocation(), refreshBrands()])
     syncFromStore()
     await refreshSide()
 
@@ -1060,6 +1079,9 @@ function stopIndexPolling() {
 }
 
 onUnmounted(stopIndexPolling)
+
+// 品牌（产品名）由「数据库索引位置」文件夹派生，不再在设置页维护枚举：
+// 新增产品 = 配置一个命中品牌别名的文件夹；删除产品 = 移除该位置。
 
 // ---- 索引统计 --------------------------------------------------------------
 
@@ -1630,7 +1652,6 @@ const manualArchived = computed(() => kbStats.value?.manuals_archived ?? 0)
               </label>
             </div>
           </template>
-
 
           <div class="cfg-actions">
             <button class="btn ghost sm" type="button" @click="resetRetrieval">
@@ -2426,17 +2447,6 @@ p.cfg-hint { margin: 0; }
   font-size: 11.5px;
   line-height: 1;
 }
-.chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
-.chip button {
-  border: 0;
-  background: none;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  border-radius: 3px;
-}
-.chip button:hover { color: var(--red); }
 .chip.add {
   border-style: dashed;
   border-color: var(--blue-line);
@@ -2445,22 +2455,7 @@ p.cfg-hint { margin: 0; }
   cursor: pointer;
 }
 .chip.add:hover { background: var(--blue-soft); }
-.chip.brand { cursor: pointer; font-family: inherit; }
-.chip.brand:hover { border-color: var(--blue-line); }
-.chip.brand .chip-state {
-  font-size: 9.5px;
-  color: var(--green-ink);
-  background: var(--green-soft);
-  border-radius: 3px;
-  padding: 1px 3px;
-}
-.chip.brand.off { opacity: 0.55; border-style: dashed; }
-.chip.brand.off .chip-state { color: var(--muted); background: var(--hairline-soft); }
 .chips-empty { font-size: 10.5px; color: var(--muted); }
-
-.chip-input { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 220px; min-width: 180px; }
-.chip-input .input { height: 28px; font-size: 11.5px; }
-.chip-input .btn { height: 28px; }
 
 /* ---------------- 索引统计（一行版） ----------------
  * 原来是两组上下叠的「大数字 + 小标签」，占两行；现在压成一行小字，

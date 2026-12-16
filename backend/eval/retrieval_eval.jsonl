@@ -1,0 +1,43 @@
+# 检索评测样本（JSONL，一行一题；以 # 开头的行是注释，空行忽略）
+# 字段说明：
+#   id        唯一标识，基线对比按它对齐
+#   question  用户原话（会走 branding.resolve_scope 自动收窄，贴近真实问答）
+#   scope     前端传的范围；mode=all 表示交给问句自动判断
+#   expect    命中锚点列表，任一锚点的所有字段都匹配即算这题命中
+#             锚点字段：manual（手册名子串）/ title（title_path 子串）/ note（note_path 子串）/ page
+#   kind      manual | note | mixed | web（web 是「库里没有，应该落空/联网」的样本，不参与命中率）
+{"id": "acs-homing", "question": "ACS 回零方式有哪些", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Homing Methods", "title": "Homing"}, {"manual": "ACSPL-Commands-Variables", "title": "Homing Methods"}, {"manual": "ACSPL-Commands-Variables", "title": "Predefined Homing Methods"}]}
+{"id": "acs-settlea", "question": "ACS 的 SETTLEA 取值范围是多少", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "SETTLEA"}]}
+{"id": "acs-jog", "question": "ACS 的 JOG 指令怎么用", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "2.6.2 JOG"}, {"manual": "ACSPL-Commands-Variables", "title": "Jog, JogM"}]}
+{"id": "acs-etype", "question": "ACS 反馈类型有哪些", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "E_TYPE"}, {"manual": "ACSPL-Commands-Variables", "title": "E2_TYPE"}]}
+{"id": "acs-gear", "question": "ACS 电子齿轮比怎么设置", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "SLVRAT"}, {"manual": "ACSPL-Commands-Variables", "title": "EFAC"}]}
+{"id": "acs-limit", "question": "ACS 限位开关怎么接", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACS快速调试指南", "title": "限位开关验证"}, {"manual": "ACSPL-Commands-Variables", "title": "SLLIMIT"}, {"manual": "Homing Methods", "title": "Home to Limit Switch"}]}
+{"id": "acs-error", "question": "ACS 报错怎么看", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Errors & Diagnostics", "title": "Diagnostics"}, {"manual": "Errors & Diagnostics", "title": "常用查询方法"}, {"manual": "Errors & Diagnostics", "title": "FAULT"}]}
+# 注：ACS / Agito 各有一本 PEG 手册，多个 anchor 都算对（问句没点名品牌）
+{"id": "acs-peg", "question": "位置触发怎么配置", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "ASSIGNPEG"}, {"manual": "ACSPL-Commands-Variables", "title": "STARTPEG"}, {"manual": "Improved PEG"}, {"manual": "Agito PEG"}]}
+{"id": "acs-interp", "question": "ACS 插补运动 PT 和 PVT 有什么区别", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "插补运动", "title": "PT 和PVT"}]}
+{"id": "acs-fullcloseloop", "question": "ACS 全闭环怎么配置", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "全闭环"}, {"manual": "ACSPL-Commands-Variables", "title": "SLVRAT"}]}
+{"id": "agito-jog", "question": "Agito 的 JOG 怎么用", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "AAmotion", "title": "Jog运动"}, {"manual": "PCSuite_Keyword", "title": "Jog"}]}
+{"id": "agito-homing", "question": "Agito 回零步骤是什么", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Agito回零", "title": "回零"}, {"manual": "PCSuite_Keyword", "title": "Homing"}]}
+{"id": "agito-gantry", "question": "Agito 龙门怎么调试", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Agito 龙门", "title": "龙门"}]}
+{"id": "agito-force", "question": "Agito 力控怎么设置", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Agito 力控", "title": "力控"}]}
+{"id": "agito-modbus", "question": "Agito 的 Modbus 通讯地址怎么对应", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "Agito Modbus", "title": "Modbus"}, {"manual": "Modbus对应地址", "title": "APos"}]}
+{"id": "agito-errcomp", "question": "Agito 误差补偿怎么设置", "scope": {"mode": "all"}, "kind": "manual", "expect": [{"manual": "误差补偿", "title": "误差补偿"}]}
+{"id": "note-yigao", "question": "易高有什么问题", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "易高-玻璃切割.md"}]}
+{"id": "note-juguang", "question": "炬光光通讯那边有什么记录", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260821.md"}, {"note": "20260826.md"}]}
+{"id": "note-antu", "question": "安图生物追焦 AIN 波动怎么处理", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260825.md"}, {"note": "20260904.md"}]}
+{"id": "note-changfeng", "question": "长峰机电军工 mphase 变化怎么排查", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260818.md"}, {"note": "20260819.md"}]}
+{"id": "note-xinhui", "question": "芯晖半导体 Notch 边缘检测", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "芯晖-半导体.md"}]}
+{"id": "note-jukang", "question": "聚康 3D 打印的问题", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "聚康-3D打印.md"}]}
+{"id": "note-kairui", "question": "科瑞锂电龙门撞机报警 FB1", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260907.md"}]}
+{"id": "note-zhuohong", "question": "卓宏机床 MSPeed 改不了", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260823.md"}]}
+{"id": "note-zhongtewei", "question": "中特微平台震动怎么排查", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "20260920.md"}]}
+{"id": "note-huanxiang", "question": "换相怎么调", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "手动换相.md"}, {"note": "换相.md"}]}
+{"id": "note-blackbox", "question": "黑匣子功能怎么用", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "黑匣子功能.md"}]}
+{"id": "note-ethercat", "question": "EtherCAT 的 PDO 是什么", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "EtherCat介绍.md"}]}
+{"id": "note-python", "question": "Python 里怎么定义变量", "scope": {"mode": "all"}, "kind": "note", "expect": [{"note": "Python学习.md"}]}
+{"id": "mixed-acs-gaochuang-jog", "question": "ACS 和高创的 JOG 有什么区别", "scope": {"mode": "all"}, "kind": "mixed", "expect": [{"manual": "ACSPL-Commands-Variables", "title": "JOG"}]}
+{"id": "web-gaochuang-e01", "question": "高创 CDHD 报警 E01 怎么处理", "scope": {"mode": "all"}, "kind": "web", "expect": []}
+{"id": "web-zhengyundong-zbasic", "question": "正运动 ZBasic 编程手册在哪", "scope": {"mode": "all"}, "kind": "web", "expect": []}
+{"id": "web-zhengzhou-food", "question": "郑州有什么好吃的", "scope": {"mode": "all"}, "kind": "web", "expect": []}
+{"id": "web-panasonic-a6l", "question": "松下 A6L 编码器报警代码是多少", "scope": {"mode": "all"}, "kind": "web", "expect": []}

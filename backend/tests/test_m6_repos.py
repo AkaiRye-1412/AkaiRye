@@ -1,4 +1,4 @@
-"""M6 代码仓库：发现 / 只读状态 / 置顶隐藏（FR-GIT-01~05）。"""
+"""M6 代码仓库：发现 / 只读状态 / 隐藏 / 打开文件夹（FR-GIT-01~05）。"""
 
 import shutil
 import subprocess
@@ -74,18 +74,70 @@ def test_refresh_and_display(code_root):
         repos = git_service.list_repos(conn)
         assert len(repos) == 2
 
-        # 置顶 repo-a，隐藏 repo-b
+        # 隐藏 repo-b（不再支持置顶）
         a = next(r for r in repos if r["name"] == "repo-a")
         b = next(r for r in repos if r["name"] == "repo-b")
-        git_service.set_display(conn, a["path"], "pin")
         git_service.set_display(conn, b["path"], "hidden")
 
         visible = git_service.list_repos(conn)
         assert [r["name"] for r in visible] == ["repo-a"]
-        assert visible[0]["display"] == "pin"
+        assert visible[0]["display"] == "normal"
 
         with_hidden = git_service.list_repos(conn, include_hidden=True)
         assert {r["name"] for r in with_hidden} == {"repo-a", "repo-b"}
+
+        with pytest.raises(ValueError):
+            git_service.set_display(conn, a["path"], "pin")
+
+
+def test_open_folder_rejects_unknown_path(code_root):
+    """打开文件夹只允许已入库仓库，未知路径 404；不能借接口打开任意目录。"""
+    from app.db import database, migrations
+    from app.services import config_service
+
+    migrations.init_db()
+    with database.get_conn() as conn:
+        config_service.save_many(conn, {"paths": {"code_roots": [str(code_root)]}})
+        git_service.refresh(conn)
+
+        with pytest.raises(FileNotFoundError):
+            git_service.open_folder(conn, str(code_root / "not-a-repo"))
+
+
+def test_migration_v22_drops_pin(code_root):
+    """v22（合并自远端 v19）：旧库里的 pin 归为 normal，display CHECK 收紧为 normal/hidden。"""
+    from app.db import database, migrations
+
+    migrations.init_db()
+    with database.get_conn() as conn:
+        # 模拟 v21 旧库：表定义仍是三态 CHECK，且存在一条 pin 记录
+        conn.execute("DROP TABLE git_repo")
+        conn.execute(
+            """
+            CREATE TABLE git_repo (
+                path TEXT PRIMARY KEY,
+                display TEXT NOT NULL DEFAULT 'normal' CHECK (display IN ('pin','normal','hidden')),
+                refreshed_at TEXT, branch TEXT, ahead INTEGER, behind INTEGER, dirty INTEGER,
+                last_commit TEXT, last_commit_at TEXT, error TEXT,
+                remote_url TEXT, commit_count INTEGER,
+                staged INTEGER, unstaged INTEGER, untracked INTEGER
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO git_repo (path, display) VALUES (?, 'pin')",
+            (str(code_root / "repo-a"),),
+        )
+        conn.execute("DELETE FROM schema_migrations WHERE version=22")
+        conn.commit()
+
+        migrations.apply_migrations(conn)
+
+        row = conn.execute("SELECT display FROM git_repo WHERE path=?", (str(code_root / "repo-a"),)).fetchone()
+        assert row["display"] == "normal"
+        with pytest.raises(Exception):
+            conn.execute("UPDATE git_repo SET display='pin' WHERE path=?", (str(code_root / "repo-a"),))
+            conn.commit()
 
 
 def test_clearing_roots_clears_repo_list(code_root):

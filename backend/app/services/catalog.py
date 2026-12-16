@@ -298,6 +298,10 @@ def get(conn) -> Catalog:
     built.fingerprint = fp
     with _catalog_lock:
         _catalog = built
+    # 目录变了，缓存的短 id（A12…）就指向别的章节了——必须一起清掉。
+    # 缓存键里也带了指纹（见 select），这里清只是别留一堆永远不会再命中的旧条目。
+    with _select_lock:
+        _select_cache.clear()
     logger.info("目录映射已构建：%d 本手册 / %d 个章节", len(built.groups), built.total)
     return built
 
@@ -454,7 +458,7 @@ def select(conn, question: str, scope: dict | None = None, *, allow_llm: bool = 
     """把中文问题映射到手册章节。
 
     返回 {sections: [Section], source: "llm"/"", candidates: int}。
-    纯英文问题、未开启、无可选章节时返回空 sections（调用方据此跳过这一路召回）。
+    纯英文问题、未开启 LLM、无可选章节时返回空 sections（调用方据此跳过这一路召回）。
     """
     empty = {"sections": [], "source": "", "candidates": 0}
     text = (question or "").strip()
@@ -472,7 +476,11 @@ def select(conn, question: str, scope: dict | None = None, *, allow_llm: bool = 
     if len(index) < MIN_ENTRIES:
         return empty
 
-    cache_key = f"{hash(text)}|{','.join(map(str, manuals))}"
+    # 缓存键带目录指纹：短 id（A1、A2…）是按「目录里的数组下标」现编号的，
+    # 手册一增删，同一批 id 就指向别的章节。只按 (问题, 手册集合) 缓存的话，
+    # 指纹变化后旧条目仍会命中，静默返回一篇已经对不上的章节（`get` 重建时
+    # 也会清空，两处冗余是故意的：指纹比对本身有成本，不能靠它兜底正确性）。
+    cache_key = f"{cat.fingerprint}|{hash(text)}|{','.join(map(str, manuals))}"
     with _select_lock:
         hit = _select_cache.get(cache_key)
     if hit is not None:

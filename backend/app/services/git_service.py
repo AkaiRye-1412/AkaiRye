@@ -3,7 +3,8 @@
 职责边界（需求 4.7 / 设计 7.3）：
 - 自动发现（FR-GIT-01）：读配置 `paths.code_roots`（1~3 个代码根目录），递归发现 `.git`
   仓库作为候选，不去 git 客户端里登记任何东西；
-- 置顶/隐藏（FR-GIT-02）：display 三态 pin / normal / hidden 持久化到 git_repo 表；
+- 隐藏/打开文件夹（FR-GIT-02）：display 两态 normal / hidden 持久化到 git_repo 表；
+  「打开文件夹」交给本机文件管理器（Windows 资源管理器），只允许打开已发现的仓库目录；
 - 只读（FR-GIT-05）：只用 `git status / log / rev-list` 等读命令经 subprocess 读取，
   不做 commit / push / pull / 切分支；需要写操作走终端（「在此目录打开终端」）；
 - 展示粒度（FR-GIT-04）：当前分支、未提交文件数、领先/落后远端提交数、最近一次提交；
@@ -18,6 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -262,7 +265,7 @@ def read_status(path: str) -> dict:
 
 
 def _existing_states(conn) -> dict[str, str]:
-    """已发现仓库的历史展示状态（pin/normal/hidden），刷新时沿用，不重置用户设置。"""
+    """已发现仓库的历史展示状态（normal/hidden），刷新时沿用，不重置用户设置。"""
     return {
         r["path"]: r["display"]
         for r in conn.execute("SELECT path, display FROM git_repo").fetchall()
@@ -285,7 +288,7 @@ def _prune_outside_roots(conn, roots: list[str]) -> list[str]:
     为什么必须删：refresh 只 upsert「这一轮发现到的」仓库，从不删行。用户在设置里把
     某个代码根删掉（或清空全部）之后，那一批记录会永远留在 git_repo 里，首页「项目
     开发」和仓库页照旧显示——看起来像设置没生效。取消根目录的语义就是「这些项目不再
-    由工作台管」，记录留着只是噪音（置顶/隐藏设置一并丢弃，也符合移出范围的语义）。
+    由工作台管」，记录留着只是噪音（隐藏设置一并丢弃，也符合移出范围的语义）。
     """
     rows = conn.execute("SELECT path FROM git_repo").fetchall()
     stale = [r["path"] for r in rows if not _under_any_root(r["path"], roots)]
@@ -299,7 +302,7 @@ def _prune_outside_roots(conn, roots: list[str]) -> list[str]:
 def refresh(conn) -> dict:
     """发现 + 读状态 + 落库。返回摘要（供接口/日志）。
 
-    每次全量重建派生状态，但保留用户置顶/隐藏设置；仍留在代码根下的仓库，即使这次
+    每次全量重建派生状态，但保留用户隐藏设置；仍留在代码根下的仓库，即使这次
     没扫到（外置盘临时掉线等）也保留记录并标 missing，不丢设置。
     """
     if not _git_available():
@@ -407,7 +410,7 @@ def _repo_dict(row) -> dict:
 
 # 「删除」过的仓库路径清单（config 键 repos.removed）：不显示、也不再被扫描收回来。
 # 为什么不直接把 git_repo.display 置为 'removed'：建表时 display 有
-# CHECK (pin/normal/hidden)，加值要重建表（SQLite 改不了 CHECK）；而清单本来就是独立概念
+# CHECK (normal/hidden)，加值要重建表（SQLite 改不了 CHECK）；而清单本来就是独立概念
 # ——它要跨「刷新时重建行」存活，放在 config 里正好。
 _REMOVED_KEY = "repos"
 
@@ -423,7 +426,7 @@ def removed_paths(conn) -> set[str]:
 
 
 def list_repos(conn, include_hidden: bool = False) -> list[dict]:
-    """列出仓库，置顶优先、同档按名称排序。
+    """列出仓库，普通在前、隐藏在后，同档按路径排序。
 
     hidden 默认不返回（前端有开关显式要）；删除过的（repos.removed 里）任何时候都不返回。
     """
@@ -431,7 +434,7 @@ def list_repos(conn, include_hidden: bool = False) -> list[dict]:
     params: list = []
     if not include_hidden:
         sql += " WHERE display != 'hidden'"
-    sql += " ORDER BY (display='pin') DESC, (display='hidden') ASC, path ASC"
+    sql += " ORDER BY (display='hidden') ASC, path ASC"
     rows = conn.execute(sql, params).fetchall()
     skip = removed_paths(conn)
     return [d for d in (_repo_dict(r) for r in rows) if _norm_path(d["path"]) not in skip]
@@ -458,9 +461,9 @@ def remove_repo(conn, path: str) -> dict:
 
 
 def set_display(conn, path: str, display: str) -> dict:
-    """置顶 / 取消置顶 / 隐藏（FR-GIT-02）。目标仓库必须先已发现落库。"""
-    if display not in ("pin", "normal", "hidden"):
-        raise ValueError("display 仅支持 pin / normal / hidden")
+    """隐藏 / 恢复显示（FR-GIT-02）。目标仓库必须先已发现落库。"""
+    if display not in ("normal", "hidden"):
+        raise ValueError("display 仅支持 normal / hidden")
     row = conn.execute("SELECT * FROM git_repo WHERE path=?", (path,)).fetchone()
     if row is None:
         raise FileNotFoundError(path)
@@ -469,11 +472,166 @@ def set_display(conn, path: str, display: str) -> dict:
     return _repo_dict(conn.execute("SELECT * FROM git_repo WHERE path=?", (path,)).fetchone())
 
 
+_WIN_OPEN_FOLDER_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$Target = $env:AKAI_FOLDER_TARGET
+$leaf = [System.IO.Path]::GetFileName($Target.TrimEnd('\', '/'))
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class AkaiOpenFg {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  public static IntPtr FindExplorer(string titlePart) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) { return true; }
+      uint p; GetWindowThreadProcessId(h, out p);
+      try {
+        var proc = System.Diagnostics.Process.GetProcessById((int)p);
+        if (proc.ProcessName != "explorer") { return true; }
+      } catch { return true; }
+      if (!string.IsNullOrEmpty(titlePart)) {
+        StringBuilder sb = new StringBuilder(512);
+        GetWindowText(h, sb, 512);
+        if (sb.ToString().IndexOf(titlePart, StringComparison.OrdinalIgnoreCase) < 0) { return true; }
+      }
+      found = h;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static void Force(IntPtr h) {
+    if (h == IntPtr.Zero) { return; }
+    uint owner;
+    uint tid = GetWindowThreadProcessId(h, out owner);
+    uint cur = GetCurrentThreadId();
+    AttachThreadInput(cur, tid, true);
+    ShowWindow(h, 9);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    AttachThreadInput(cur, tid, false);
+  }
+}
+"@
+
+$shell = New-Object -ComObject Shell.Application
+$shell.Open($Target)
+
+# 轮询等该目录的资源管理器窗口出现（最多约 4 秒），再拉到最前
+for ($i = 0; $i -lt 20; $i++) {
+  Start-Sleep -Milliseconds 200
+  $h = [AkaiOpenFg]::FindExplorer($leaf)
+  if ($h -ne [IntPtr]::Zero) {
+    [AkaiOpenFg]::Force($h)
+    break
+  }
+}
+"""
+
+_WIN_OPEN_FOLDER_SCRIPT_FILE = os.path.join(tempfile.gettempdir(), "akai_open_folder.ps1")
+
+
+def _open_windows_folder(target: Path) -> None:
+    """用资源管理器打开目录并强制把窗口提到最前。
+
+    `os.startfile(path)` 在后台服务进程里打开的窗口常常被浏览器压在后面
+    （explorer 遵守前台锁），用户以为按钮没反应。这里用 PowerShell 的
+    Shell.Application 打开目录，再轮询找到该目录的资源管理器窗口并调用
+    SetForegroundWindow 前置。目录路径经环境变量传入，避免中文/空格引号问题。
+    """
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = {**os.environ, "AKAI_FOLDER_TARGET": str(target)}
+    try:
+        with open(_WIN_OPEN_FOLDER_SCRIPT_FILE, "w", encoding="utf-8-sig", newline="\r\n") as fh:
+            fh.write(_WIN_OPEN_FOLDER_SCRIPT)
+        proc = subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                _WIN_OPEN_FOLDER_SCRIPT_FILE,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+    except (OSError, FileNotFoundError):
+        # 没有 powershell / 写不了临时脚本时退回最朴素的 startfile
+        os.startfile(str(target))  # type: ignore[attr-defined]
+        return
+    # 不等它结束：前置脚本最多跑 4 秒后自己退出，别卡住接口响应
+    threading.Thread(target=proc.wait, daemon=True, name="open-folder-fg").start()
+
+
+def open_folder(conn, path: str) -> dict:
+    """用系统文件管理器打开仓库目录（仅限已入库的仓库，防止任意路径打开）。
+
+    跨平台：Windows 资源管理器 / macOS Finder / Linux xdg-open。
+    Windows 下会强制把资源管理器窗口提到最前，避免被浏览器压住。
+    """
+    row = conn.execute("SELECT path FROM git_repo WHERE path=?", (path,)).fetchone()
+    if row is None:
+        raise FileNotFoundError(path)
+    target = Path(row["path"])
+    if not target.is_dir():
+        raise FileNotFoundError(path)
+    if sys.platform.startswith("win"):
+        _open_windows_folder(target)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+    return {"path": str(target), "opened": True}
+
+
 # ---- 定期刷新（FR-GIT-03：启动时与定期自动刷新，默认每 30 分钟） ----
 
 _REFRESH_INTERVAL_SECONDS = 30 * 60
 _refresh_thread: "threading.Thread | None" = None
 _refresh_stop = threading.Event()
+
+# 一次性后台刷新线程（配置变更后触发）：登记起来，关闭时统一 join。
+# 2026-12-15：此前 start() 后把句柄丢掉，线程里的 DB 连接活过应用生命周期——
+# 测试里表现为下一个用例删临时库文件 WinError 32，生产里则是关停后仍在跑 git。
+_oneshot_lock = threading.Lock()
+_oneshot_threads: "set[threading.Thread]" = set()
+_JOIN_TIMEOUT_SECONDS = 5.0
+# 关闭态：stop_periodic_refresh 之后到下次 start_periodic_refresh 之间，拒绝再起新线程。
+# 关闭流程里配置处理器还会调 refresh_in_background（如清空 paths 时重挂 watchdog），
+# 若照常起线程，它会在下次启动前拿着旧库跑一次 refresh——测试里表现为删掉下一个
+# 用例刚写入的仓库记录（pruned 断言莫名变成 0）。
+_shutting_down = False
+
+
+def _spawn_oneshot(target, name: str) -> None:
+    """起一次性守护线程，跑完自动从登记表摘除；关闭态下直接跳过。"""
+    def _run() -> None:
+        try:
+            target()
+        finally:
+            with _oneshot_lock:
+                _oneshot_threads.discard(threading.current_thread())
+
+    with _oneshot_lock:
+        if _shutting_down:
+            return
+        t = threading.Thread(target=_run, daemon=True, name=name)
+        _oneshot_threads.add(t)
+    t.start()
 
 
 def start_periodic_refresh(conn_factory) -> None:
@@ -483,17 +641,26 @@ def start_periodic_refresh(conn_factory) -> None:
     不打断服务（前端手动「刷新」仍可用）。首次刷新延迟 5s，让服务先对外可用，
     也避免测试里 lifespan 一启动就抢 DB 连接导致文件句柄冲突。
     """
-    global _refresh_thread
+    global _refresh_thread, _refresh_stop
+    global _shutting_down
     if _refresh_thread is not None and _refresh_thread.is_alive():
         return
+    _shutting_down = False          # 重新启动：放行一次性线程
+    # 2026-12-15：停止信号按线程一份，不再共用模块级 Event。
+    # 共用时：关闭 set 后线程尚未醒来，再次启动 clear 会把旧线程「复活」——
+    # 它带着上一次的 conn_factory 永久刷旧库，且 is_alive=true 让新线程永不启动
+    # （uvicorn --reload 与连续建 TestClient 都会踩中）。每个线程持有自己的 Event，
+    # 旧线程无论何时醒来看到的都是已置位的自己的信号，必然退出。
+    stop_event = threading.Event()
+    _refresh_stop = stop_event
 
     def _loop() -> None:
         first = True
-        while not _refresh_stop.is_set():
+        while not stop_event.is_set():
             # 首次延迟，之后按固定周期
-            _refresh_stop.wait(5.0 if first else _REFRESH_INTERVAL_SECONDS)
+            stop_event.wait(5.0 if first else _REFRESH_INTERVAL_SECONDS)
             first = False
-            if _refresh_stop.is_set():
+            if stop_event.is_set():
                 return
             try:
                 conn = conn_factory()
@@ -514,8 +681,29 @@ def start_periodic_refresh(conn_factory) -> None:
 
 
 def stop_periodic_refresh() -> None:
-    """停止后台刷新（供应用关闭时调用）。"""
+    """停止后台刷新（供应用关闭时调用）。
+
+    定期线程与一次性刷新线程都要 join：它们各自持有一条 DB 连接，
+    不 join 就等于把句柄留给下一个使用同库的进程/用例。
+    """
+    global _refresh_thread, _shutting_down
+    with _oneshot_lock:
+        _shutting_down = True       # 先置位：下面 join 期间新起的线程会被拒绝
     _refresh_stop.set()
+    with _oneshot_lock:
+        pending = list(_oneshot_threads)
+    thread = _refresh_thread
+    if thread is not None:
+        pending.append(thread)
+        _refresh_thread = None      # 已 join 过，下次启动会建新线程
+    deadline = time.monotonic() + _JOIN_TIMEOUT_SECONDS
+    for t in pending:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            logger.warning("关闭时仍有 %d 个仓库刷新线程未收尾（超时 %.0fs）",
+                           len(_oneshot_threads), _JOIN_TIMEOUT_SECONDS)
+            break
+        t.join(timeout=remain)
 
 
 def refresh_in_background(conn_factory) -> None:
@@ -535,7 +723,7 @@ def refresh_in_background(conn_factory) -> None:
         except Exception:  # noqa: BLE001 - 后台任务异常不传播
             logger.exception("配置变更后的仓库刷新失败")
 
-    threading.Thread(target=_run, daemon=True, name="git-repo-refresh-on-config").start()
+    _spawn_oneshot(_run, "git-repo-refresh-on-config")
 
 
 # ---- watchdog 监听：代码有改动自动刷新（无需手动点「刷新」） ----

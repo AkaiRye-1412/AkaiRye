@@ -614,6 +614,18 @@ onUnmounted(() => {
         <h2>PDF 手册</h2>
         <span class="count-pill">{{ total }} 本</span>
       </div>
+      <!-- 状态筛选放标题行：少占一整行纵向空间，紧凑模式下的列表能多露出几行 -->
+      <div class="pdf-filters seg sm">
+        <button
+          v-for="f in FILTERS"
+          :key="f.key"
+          class="seg-btn"
+          :class="{ active: filter === f.key }"
+          @click="filter = f.key"
+        >
+          {{ f.label }}<em>{{ counts[f.key] }}</em>
+        </button>
+      </div>
       <div class="pdf-actions">
         <button class="btn ghost sm" :disabled="rootMissing || loading || actingId !== 0" @click="rescan">
           <Icon name="refresh" :size="14" /><span>重新扫描</span>
@@ -642,17 +654,6 @@ onUnmounted(() => {
 
     <template v-else>
       <div v-if="!props.split" class="pdf-toolbar">
-        <div class="seg sm">
-          <button
-            v-for="f in FILTERS"
-            :key="f.key"
-            class="seg-btn"
-            :class="{ active: filter === f.key }"
-            @click="filter = f.key"
-          >
-            {{ f.label }}<em>{{ counts[f.key] }}</em>
-          </button>
-        </div>
         <div class="pdf-brandbar">
           <button
             class="pdf-brand"
@@ -1030,6 +1031,12 @@ onUnmounted(() => {
 .pdf-hint p { margin: 2px 0 0; font-size: 11px; line-height: 1.5; }
 .pdf-hint .btn { margin-left: auto; flex: none; }
 
+/* 状态筛选（标题行内）：夹在标题与右侧按钮之间，宽度不够时整组换行 */
+.pdf-filters { margin-left: auto; }
+.pdf-filters .seg-btn { height: 24px; padding: 0 8px; font-size: 11.5px; }
+/* 标题行只剩 PDF 手册 + 筛选 + 两个按钮：把筛选与按钮一起靠右 */
+.pdf-card.compact .card-title { margin-right: auto; }
+
 .pdf-toolbar {
   display: flex;
   align-items: center;
@@ -1128,6 +1135,21 @@ onUnmounted(() => {
 .pdf-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; transition: opacity 0.2s ease; }
 /* 嵌在知识库页里的紧凑模式：列表限高，避免手册多时把页面拉得很长 */
 .pdf-card.compact .pdf-list { max-height: 430px; }
+
+/* ---------------- 紧凑模式：整体收紧纵向留白 ----------------
+   知识库页里这一卡只是「手册侧」的辅助区，上方已有指标与笔记索引，
+   解析入库时再多出进度条一行。默认的卡片间距（15px 头 + 10px 工具栏 + 6px 表头）
+   在这里会显得过于松散，逐层压到只剩必要间隔。 */
+.pdf-card.compact .card-head { padding: 11px 14px 8px; gap: 8px; }
+.pdf-card.compact .card-head h2 { font-size: 14px; }
+.pdf-card.compact .pdf-toolbar { padding: 0 14px 7px; gap: 6px; }
+.pdf-card.compact .pdf-brandbar { gap: 4px; }
+.pdf-card.compact .pdf-brand { height: 21px; padding: 0 7px; font-size: 10px; }
+.pdf-card.compact .pdf-progress { padding: 0 14px 7px; }
+.pdf-card.compact .pdf-table-head { padding: 5px 14px; }
+.pdf-card.compact .pdf-row,
+.pdf-card.compact .pdf-group { padding-left: 14px; padding-right: 14px; }
+.pdf-card.compact .card-foot { padding: 8px 14px; }
 .pdf-list.loading { opacity: 0.6; }
 
 .pdf-group {
